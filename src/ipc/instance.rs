@@ -66,7 +66,7 @@ fn check_private_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn bind_private(path: &Path) -> io::Result<UnixListener> {
+pub(crate) fn bind_private(path: &Path) -> io::Result<UnixListener> {
     // SAFETY: umask only changes this process's file-creation mask.
     let old = unsafe { libc::umask(0o177) };
     let r = UnixListener::bind(path);
@@ -103,10 +103,11 @@ pub fn acquire(path: &Path) -> io::Result<Instance> {
             return Err(err);
         }
         match connect(path) {
-            Ok(mut s) => {
-                write_msg(&mut s, &ClientMsg::Show)?;
-                return Ok(Instance::Forwarded);
-            }
+            Ok(mut s) => match write_msg(&mut s, &ClientMsg::Show) {
+                Ok(()) => return Ok(Instance::Forwarded),
+                // The holder is dying (restart-to-update): keep retrying the lock.
+                Err(e) => last = Some(e),
+            },
             Err(e) => last = Some(e),
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -195,6 +196,45 @@ mod tests {
         assert!(matches!(acquire(&p).unwrap(), Instance::Primary(..)));
         t.join().unwrap();
         assert!(lock_path(&p).exists());
+    }
+
+    /// A holder that accepts and closes at once makes the forward write fail (EPIPE) or
+    /// succeed depending on timing; either way `acquire` must not return an error while the
+    /// holder is dying.
+    #[test]
+    fn failed_forward_write_is_retried_not_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = socket_path(dir.path(), Path::new("/cfg"));
+        let held = hold_lock(&p);
+        let l = UnixListener::bind(&p).unwrap();
+        let sock = p.clone();
+        let t = std::thread::spawn(move || {
+            l.set_nonblocking(true).unwrap();
+            let end = std::time::Instant::now() + Duration::from_millis(400);
+            while std::time::Instant::now() < end {
+                drop(l.accept()); // accept and close at once
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = std::fs::remove_file(&sock);
+            drop(held);
+        });
+        let r = acquire(&p);
+        assert!(r.is_ok(), "{:?}", r.err());
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn lock_held_without_a_socket_waits_then_becomes_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = socket_path(dir.path(), Path::new("/cfg"));
+        let held = hold_lock(&p);
+        assert!(!p.exists());
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held);
+        });
+        assert!(matches!(acquire(&p).unwrap(), Instance::Primary(..)));
+        t.join().unwrap();
     }
 
     #[test]

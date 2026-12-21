@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use crate::daemon::updater;
 use crate::daemon::tray;
 use crate::daemon::window_slot::ConnId;
 use crate::daemon::workers::{DesktopJob, Sink, ThumbWorker, now_ms, spawn_desktop_worker};
+use crate::ipc::instance;
 use crate::ipc::framing::{LineReader, write_msg};
 use crate::ipc::proto::{ClientMsg, DaemonMsg};
 use crate::plasma::PlasmaDesktop;
@@ -127,6 +129,7 @@ struct Shell {
     desktop: Sender<DesktopJob>,
     thumbs: ThumbWorker,
     socket_path: Option<PathBuf>,
+    next_conn: Arc<AtomicU64>,
     debug: bool,
     tray: Option<Sender<TrayState>>,
     paths: Paths,
@@ -136,6 +139,18 @@ impl Shell {
     fn refresh_tray(&self, t: TrayState) {
         if let Some(h) = &self.tray {
             let _ = h.send(t);
+        }
+    }
+
+    /// Re-creates the instance socket after a failed update spawn.
+    fn rebind(&self) {
+        let Some(sp) = &self.socket_path else { return };
+        match instance::bind_private(sp) {
+            Ok(l) => {
+                let (tx, next) = (self.tx.clone(), self.next_conn.clone());
+                std::thread::spawn(move || accept_loop(l, tx, next));
+            }
+            Err(e) => log(format_args!("cannot rebind the instance socket: {e}")),
         }
     }
 
@@ -173,16 +188,25 @@ impl Shell {
                         let _ = tx.lock().unwrap().send(Inbox::Event(e));
                     }));
                 }
-                Effect::InstallUpdate(p) => match spawn_installed(&p) {
-                    // The new daemon takes over; the window sees EOF and exits.
-                    Ok(()) => self.exit_now(),
-                    Err(e) => {
-                        let msg = format!("Unable to start the update: {e}");
-                        let _ = self.tx.send(Inbox::Event(DaemonEvent::Updater(
-                            UpdaterEvent::Error(msg),
-                        )));
+                Effect::InstallUpdate(p) => {
+                    // Unlink first: the newcomer gets ENOENT and keeps retrying the lock
+                    // until this process exits, instead of connecting to a dying socket.
+                    if let Some(sp) = &self.socket_path {
+                        let _ = std::fs::remove_file(sp);
                     }
-                },
+                    match spawn_installed(&p) {
+                        // The new daemon takes over; the window sees EOF and exits.
+                        Ok(()) => self.exit_now(),
+                        Err(e) => {
+                            // We still hold the instance lock: serve the socket again.
+                            self.rebind();
+                            let msg = format!("Unable to start the update: {e}");
+                            let _ = self.tx.send(Inbox::Event(DaemonEvent::Updater(
+                                UpdaterEvent::Error(msg),
+                            )));
+                        }
+                    }
+                }
                 Effect::RefreshTray(t) => self.refresh_tray(t),
                 Effect::ReconcileAutostart(on) => {
                     if let Err(e) = reconcile_autostart(&self.paths, on) {
@@ -229,8 +253,7 @@ fn spawn_window(tx: Sender<Inbox>) {
     }
 }
 
-fn accept_loop(listener: UnixListener, tx: Sender<Inbox>) {
-    let mut next: ConnId = 1;
+fn accept_loop(listener: UnixListener, tx: Sender<Inbox>, next: Arc<AtomicU64>) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -241,8 +264,7 @@ fn accept_loop(listener: UnixListener, tx: Sender<Inbox>) {
                 continue;
             }
         };
-        let conn = next;
-        next += 1;
+        let conn: ConnId = next.fetch_add(1, Ordering::Relaxed);
         let Ok(reader) = stream.try_clone() else {
             continue;
         };
@@ -308,9 +330,11 @@ pub fn run(listener: UnixListener, core: Core, mut opts: StartOptions) -> ! {
     };
     let desktop = spawn_desktop_worker(Arc::new(PlasmaDesktop::new()), sink.clone());
     let thumbs = ThumbWorker::spawn(sink);
+    let next_conn = Arc::new(AtomicU64::new(1));
     {
         let tx = tx.clone();
-        std::thread::spawn(move || accept_loop(listener, tx));
+        let next = next_conn.clone();
+        std::thread::spawn(move || accept_loop(listener, tx, next));
     }
     let debug = std::env::var_os("WALLPAPER_SHUFFLER_DEBUG_LOG").is_some_and(|v| v == "1");
     let tray = start_tray(
@@ -328,6 +352,7 @@ pub fn run(listener: UnixListener, core: Core, mut opts: StartOptions) -> ! {
         desktop,
         thumbs,
         socket_path,
+        next_conn,
         debug,
         tray,
         paths: core.paths.clone(),
