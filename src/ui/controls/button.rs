@@ -2,7 +2,7 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    BoxShadow, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString,
+    BoxShadow, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement,
     Stateful, Div, Styled, div, point, px,
 };
 
@@ -61,6 +61,16 @@ fn glow(g: Option<(f32, gpui::Rgba)>) -> Vec<BoxShadow> {
     .collect()
 }
 
+fn focus_ring() -> BoxShadow {
+    BoxShadow {
+        color: rgba(255, 255, 255, 0.9).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }
+}
+
 /// A `.button`. Attach `.on_click` only when enabled; a disabled button is dimmed, has no hover
 /// and keeps the default cursor (`pointer-events: none`).
 pub fn button(
@@ -90,10 +100,16 @@ pub fn button(
         .whitespace_nowrap()
         .shadow(glow(idle.glow))
         .when(disabled, |d| d.opacity(0.5))
+        // A `<button>` is a Tab stop (a disabled one is not); the keyboard ring is Chromium's
+        // `:focus-visible` outline approximated.
         .when(!disabled, |d| {
-            d.cursor_pointer().hover(move |s| {
-                s.bg(hot.bg).text_color(hot.text).border_color(hot.border).shadow(glow(hot.glow))
-            })
+            d.cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .hover(move |s| {
+                    s.bg(hot.bg).text_color(hot.text).border_color(hot.border).shadow(glow(hot.glow))
+                })
+                .focus_visible(|s| s.shadow(vec![focus_ring()]))
         })
         .child(label.into())
 }
