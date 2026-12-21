@@ -435,11 +435,8 @@ pub fn run_apply(job: ApplyJob, desktop: &dyn Desktop, stamp_ms: i64) -> Result<
 }
 
 #[cfg(test)]
-pub(crate) mod testkit;
-
-#[cfg(test)]
 mod tests {
-    use super::testkit::*;
+    use crate::test_support::*;
     use super::*;
     use crate::core::config::{RotationMode, SettingsPatch};
     use crate::plasma::NOT_READY_MESSAGE;

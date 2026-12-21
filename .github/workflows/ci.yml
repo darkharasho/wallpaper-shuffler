@@ -16,5 +16,7 @@ jobs:
       - name: Rust toolchain
         run: rustup toolchain install --profile minimal
       - uses: Swatinem/rust-cache@v2
+      - name: Daemon side stays GPUI-free
+        run: "! grep -rnE '\\bgpui(_platform)?\\b' src/core src/imaging src/plasma.rs src/ipc src/daemon src/update"
       - run: cargo test --locked
-      - run: cargo clippy --locked -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings

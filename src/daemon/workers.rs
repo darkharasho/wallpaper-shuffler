@@ -1,0 +1,209 @@
+//! Worker threads: one serves Plasma (status checks and applies, in order), one generates
+//! thumbnails. Both report back through a `Sink` that feeds the daemon's event channel.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, mpsc};
+
+use crate::core::{ApplyJob, run_apply};
+use crate::daemon::state::DaemonEvent;
+use crate::imaging::generate_thumbnail;
+use crate::plasma::Desktop;
+
+pub type Sink = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+pub enum DesktopJob {
+    CheckDeps,
+    Apply(ApplyJob),
+}
+
+/// Starts the thread that owns the desktop; jobs run strictly in order.
+pub fn spawn_desktop_worker(desktop: Arc<dyn Desktop>, sink: Sink) -> Sender<DesktopJob> {
+    let (tx, rx) = channel::<DesktopJob>();
+    std::thread::Builder::new()
+        .name("desktop".into())
+        .spawn(move || {
+            for job in rx {
+                let ev = match job {
+                    DesktopJob::CheckDeps => DaemonEvent::Deps(desktop.status()),
+                    DesktopJob::Apply(job) => {
+                        let r = catch_unwind(AssertUnwindSafe(|| {
+                            run_apply(job, desktop.as_ref(), now_ms())
+                        }))
+                        .unwrap_or_else(|_| Err("Wallpaper update failed unexpectedly".into()));
+                        DaemonEvent::ApplyFinished(r)
+                    }
+                };
+                sink(ev);
+            }
+        })
+        .expect("spawn desktop worker");
+    tx
+}
+
+pub struct ThumbJob {
+    pub r#gen: u64,
+    pub source: PathBuf,
+    pub dest: PathBuf,
+}
+
+pub struct ThumbWorker {
+    tx: Sender<ThumbJob>,
+    current_gen: Arc<AtomicU64>,
+}
+
+impl ThumbWorker {
+    pub fn spawn(sink: Sink) -> ThumbWorker {
+        let (tx, rx) = mpsc::channel::<ThumbJob>();
+        let current_gen = Arc::new(AtomicU64::new(0));
+        let watch = current_gen.clone();
+        std::thread::Builder::new()
+            .name("thumbs".into())
+            .spawn(move || {
+                for job in rx {
+                    if job.r#gen != watch.load(Ordering::SeqCst) || job.dest.exists() {
+                        continue;
+                    }
+                    let ok = catch_unwind(AssertUnwindSafe(|| {
+                        generate_thumbnail(&job.source, &job.dest).is_ok()
+                    }))
+                    .unwrap_or(false);
+                    if ok && job.r#gen == watch.load(Ordering::SeqCst) {
+                        sink(DaemonEvent::ThumbDone {
+                            r#gen: job.r#gen,
+                            source: job.source,
+                            thumb: job.dest,
+                        });
+                    }
+                }
+            })
+            .expect("spawn thumbnail worker");
+        ThumbWorker { tx, current_gen }
+    }
+
+    /// Replaces whatever is queued: older generations are skipped from now on.
+    pub fn queue(&self, r#gen: u64, jobs: Vec<(PathBuf, PathBuf)>) {
+        self.current_gen.store(r#gen, Ordering::SeqCst);
+        for (source, dest) in jobs {
+            let _ = self.tx.send(ThumbJob {
+                r#gen,
+                source,
+                dest,
+            });
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.current_gen.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+    use std::time::Duration;
+
+    fn sink_to(tx: Sender<DaemonEvent>) -> Sink {
+        let tx = std::sync::Mutex::new(tx);
+        Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        })
+    }
+
+    #[test]
+    fn desktop_worker_serves_deps_and_applies_in_order() {
+        let (_tmp, paths) = temp_home_with_library(1);
+        let (tx, rx) = channel();
+        let fake = Arc::new(FakeDesktop::new());
+        let w = spawn_desktop_worker(fake.clone(), sink_to(tx));
+        w.send(DesktopJob::CheckDeps).unwrap();
+        w.send(DesktopJob::Apply(ApplyJob {
+            source: paths.default_wallpaper_dir.join("a.png"),
+            kind: crate::core::ApplyKind::Restore,
+            applied_at: 1.0,
+            cache_dir: paths.cache_dir.clone(),
+        }))
+        .unwrap();
+        let t = Duration::from_secs(10);
+        assert!(matches!(rx.recv_timeout(t).unwrap(), DaemonEvent::Deps(d) if d.ready));
+        assert!(matches!(
+            rx.recv_timeout(t).unwrap(),
+            DaemonEvent::ApplyFinished(Ok(_))
+        ));
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[test]
+    fn desktop_worker_reports_apply_errors() {
+        let (_tmp, paths) = temp_home_with_library(1);
+        let (tx, rx) = channel();
+        let w = spawn_desktop_worker(Arc::new(FakeDesktop::failing("boom")), sink_to(tx));
+        w.send(DesktopJob::Apply(ApplyJob {
+            source: paths.default_wallpaper_dir.join("a.png"),
+            kind: crate::core::ApplyKind::Restore,
+            applied_at: 1.0,
+            cache_dir: paths.cache_dir.clone(),
+        }))
+        .unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(ev, DaemonEvent::ApplyFinished(Err("boom".into())));
+    }
+
+    #[test]
+    fn thumb_worker_generates_skips_existing_and_ignores_stale_or_failed() {
+        let (_tmp, paths) = temp_home_with_library(3);
+        let src = |n: &str| paths.default_wallpaper_dir.join(n);
+        let dst = |n: &str| paths.thumbnail_dir.join(format!("{n}.jpg"));
+        std::fs::write(dst("b"), b"already").unwrap();
+        std::fs::write(src("bad.png"), b"not an image").unwrap();
+        let (tx, rx) = channel();
+        let w = ThumbWorker::spawn(sink_to(tx));
+        w.queue(
+            7,
+            vec![
+                (src("bad.png"), dst("bad")),
+                (src("b.png"), dst("b")),
+                (src("a.png"), dst("a")),
+            ],
+        );
+        let ev = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            ev,
+            DaemonEvent::ThumbDone {
+                r#gen: 7,
+                source: src("a.png"),
+                thumb: dst("a")
+            }
+        );
+        assert!(dst("a").exists());
+        assert_eq!(std::fs::read(dst("b")).unwrap(), b"already");
+        assert!(!dst("bad").exists());
+        // cancelled generations are skipped
+        w.queue(9, vec![]);
+        w.tx.send(ThumbJob {
+            r#gen: 3,
+            source: src("c.png"),
+            dest: dst("c"),
+        })
+        .unwrap();
+        w.cancel();
+        w.tx.send(ThumbJob {
+            r#gen: 9,
+            source: src("c.png"),
+            dest: dst("c"),
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(rx.try_recv().is_err());
+        assert!(!dst("c").exists());
+    }
+}

@@ -1,0 +1,243 @@
+//! The daemon shell: sockets, threads and the clock around the sans-IO `DaemonState`.
+
+use std::collections::HashMap;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+use crate::core::Core;
+use crate::daemon::state::{DaemonEvent, DaemonState, Effect, StartOptions, TrayState};
+use crate::daemon::window_slot::ConnId;
+use crate::daemon::workers::{DesktopJob, Sink, ThumbWorker, now_ms, spawn_desktop_worker};
+use crate::ipc::framing::{LineReader, write_msg};
+use crate::ipc::proto::{ClientMsg, DaemonMsg};
+use crate::plasma::PlasmaDesktop;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for one wait: a suspend pauses the monotonic clock, so re-check the wall clock.
+const MAX_WAIT_MS: i64 = 60_000;
+
+enum Inbox {
+    Event(DaemonEvent),
+    NewConn(ConnId, UnixStream),
+}
+
+fn log(msg: std::fmt::Arguments) {
+    eprintln!("wallpaper-shuffler: {msg}");
+}
+
+fn effect_label(e: &Effect) -> String {
+    match e {
+        Effect::Send { conn, msg } => {
+            let kind = match msg {
+                DaemonMsg::Welcome { .. } => "Welcome",
+                DaemonMsg::Snapshot { .. } => "Snapshot",
+                DaemonMsg::ThumbReady { .. } => "ThumbReady",
+                DaemonMsg::Reply { .. } => "Reply",
+                DaemonMsg::Activate => "Activate",
+                DaemonMsg::Reject { .. } => "Reject",
+            };
+            format!("Send {{ conn: {conn}, {kind} }}")
+        }
+        Effect::QueueThumbs { r#gen, jobs } => {
+            format!("QueueThumbs {{ gen: {gen}, jobs: {} }}", jobs.len(), gen = r#gen)
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Tray hooks stay no-ops until Task 16 wires the menu, the hint and the autostart entry.
+fn refresh_tray(_state: TrayState) {}
+fn show_tray_hint() {}
+fn reconcile_autostart(_enabled: bool) {}
+/// Task 17 starts the update check / install here.
+fn start_update_check() {}
+fn install_update(_path: PathBuf) {}
+
+struct Shell {
+    tx: Sender<Inbox>,
+    conns: HashMap<ConnId, UnixStream>,
+    desktop: Sender<DesktopJob>,
+    thumbs: ThumbWorker,
+    socket_path: Option<PathBuf>,
+    debug: bool,
+}
+
+impl Shell {
+    fn drop_conn(&mut self, conn: ConnId) {
+        if let Some(s) = self.conns.remove(&conn) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn apply(&mut self, effects: Vec<Effect>) {
+        for e in effects {
+            if self.debug {
+                log(format_args!("effect {}", effect_label(&e)));
+            }
+            match e {
+                Effect::Send { conn, msg } => {
+                    let failed = match self.conns.get_mut(&conn) {
+                        Some(s) => write_msg(s, &msg).is_err(),
+                        None => false,
+                    };
+                    if failed {
+                        self.drop_conn(conn);
+                        let _ = self.tx.send(Inbox::Event(DaemonEvent::ConnClosed { conn }));
+                    }
+                }
+                Effect::Close { conn } => self.drop_conn(conn),
+                Effect::SpawnWindow => spawn_window(self.tx.clone()),
+                Effect::RunApply(job) => {
+                    let _ = self.desktop.send(DesktopJob::Apply(job));
+                }
+                Effect::CheckDeps => {
+                    let _ = self.desktop.send(DesktopJob::CheckDeps);
+                }
+                Effect::QueueThumbs { r#gen, jobs } => self.thumbs.queue(r#gen, jobs),
+                Effect::CancelThumbs => self.thumbs.cancel(),
+                Effect::StartUpdateCheck => start_update_check(),
+                Effect::InstallUpdate(p) => install_update(p),
+                Effect::RefreshTray(t) => refresh_tray(t),
+                Effect::ReconcileAutostart(on) => reconcile_autostart(on),
+                Effect::ShowTrayHint => show_tray_hint(),
+                Effect::MallocTrim => {
+                    // SAFETY: plain libc call with no pointer arguments.
+                    unsafe { libc::malloc_trim(0) };
+                }
+                Effect::Exit => {
+                    if let Some(p) = &self.socket_path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+}
+
+/// Starts `<this exe> --window` and reports its pid and exit.
+fn spawn_window(tx: Sender<Inbox>) {
+    let event = |e| {
+        let _ = tx.send(Inbox::Event(e));
+    };
+    let child = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("--window")
+                .spawn()
+                .map_err(|e| e.to_string())
+        });
+    match child {
+        Ok(mut child) => {
+            let pid = child.id();
+            event(DaemonEvent::WindowSpawned { pid });
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                let _ = tx.send(Inbox::Event(DaemonEvent::WindowExited { pid }));
+            });
+        }
+        Err(e) => event(DaemonEvent::WindowSpawnFailed(format!(
+            "Unable to open the window: {e}"
+        ))),
+    }
+}
+
+fn accept_loop(listener: UnixListener, tx: Sender<Inbox>) {
+    let mut next: ConnId = 1;
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let conn = next;
+        next += 1;
+        let Ok(reader) = stream.try_clone() else {
+            continue;
+        };
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        // Registered before the reader starts, so the shell knows the writer first.
+        if tx.send(Inbox::NewConn(conn, stream)).is_err() {
+            return;
+        }
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut lines = LineReader::new(reader);
+            while let Ok(Some(msg)) = lines.next::<ClientMsg>() {
+                if tx
+                    .send(Inbox::Event(DaemonEvent::Client { conn, msg }))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = tx.send(Inbox::Event(DaemonEvent::ConnClosed { conn }));
+        });
+    }
+}
+
+pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
+    let socket_path = listener
+        .local_addr()
+        .ok()
+        .and_then(|a| a.as_pathname().map(PathBuf::from));
+    let (tx, rx) = mpsc::channel::<Inbox>();
+    let sink: Sink = {
+        let tx = std::sync::Mutex::new(tx.clone());
+        Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(Inbox::Event(e));
+        })
+    };
+    let desktop = spawn_desktop_worker(Arc::new(PlasmaDesktop::new()), sink.clone());
+    let thumbs = ThumbWorker::spawn(sink);
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || accept_loop(listener, tx));
+    }
+    let debug = std::env::var_os("WALLPAPER_SHUFFLER_DEBUG_LOG").is_some_and(|v| v == "1");
+    let mut shell = Shell {
+        tx: tx.clone(),
+        conns: HashMap::new(),
+        desktop,
+        thumbs,
+        socket_path,
+        debug,
+    };
+    let (mut state, effects) = DaemonState::new(core, opts, now_ms());
+    shell.apply(effects);
+
+    let mut rng = |n: usize| fastrand::usize(0..n.max(1));
+    loop {
+        let now = now_ms();
+        let wait = state
+            .next_deadline()
+            .map_or(MAX_WAIT_MS, |d| (d - now).clamp(0, MAX_WAIT_MS));
+        let event = match rx.recv_timeout(Duration::from_millis(wait as u64)) {
+            Ok(Inbox::NewConn(conn, stream)) => {
+                shell.conns.insert(conn, stream);
+                continue;
+            }
+            Ok(Inbox::Event(e)) => Some(e),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => unreachable!("the shell holds a sender"),
+        };
+        let now = now_ms();
+        let timed_out = event.is_none();
+        if let Some(e) = event {
+            if let DaemonEvent::ApplyFinished(Err(msg)) = &e {
+                log(format_args!("wallpaper update failed: {msg}"));
+            }
+            if debug && !matches!(e, DaemonEvent::Tick) {
+                log(format_args!("event {e:?}"));
+            }
+            let effects = state.handle(e, now, &mut rng);
+            shell.apply(effects);
+        }
+        // Timeouts, and events that arrive after a deadline passed, both run the timers.
+        if timed_out || state.next_deadline().is_some_and(|d| d <= now) {
+            let effects = state.handle(DaemonEvent::Tick, now, &mut rng);
+            shell.apply(effects);
+        }
+    }
+}

@@ -1,5 +1,4 @@
-//! Test helpers: a scripted `Desktop` and a temp-HOME library fixture.
-//! Self-contained so it can move to `src/test_support.rs` unchanged.
+//! Test helpers: a scripted `Desktop` and a temp-HOME library fixture (cfg(test) only).
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -68,21 +67,28 @@ pub struct Fixture {
 
 /// A temp HOME with three tiny PNGs in the default wallpaper directory.
 pub fn fixture() -> Fixture {
+    let (tmp, paths) = temp_home_with_library(3);
+    let images = ["a.png", "b.png", "c.png"]
+        .iter()
+        .map(|n| paths.default_wallpaper_dir.join(n))
+        .collect();
+    Fixture { tmp, paths, images }
+}
+
+/// A temp HOME with `n` tiny PNGs (`a.png`, `b.png`, ...; at most 26) in the default
+/// wallpaper directory.
+pub fn temp_home_with_library(n: usize) -> (tempfile::TempDir, Paths) {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::from_home(tmp.path());
     paths.ensure_dirs().unwrap();
     std::fs::create_dir_all(&paths.default_wallpaper_dir).unwrap();
-    let images = ["a.png", "b.png", "c.png"]
-        .iter()
-        .map(|n| {
-            let p = paths.default_wallpaper_dir.join(n);
-            image::RgbImage::from_pixel(4, 2, image::Rgb([10, 20, 30]))
-                .save(&p)
-                .unwrap();
-            p
-        })
-        .collect();
-    Fixture { tmp, paths, images }
+    for i in 0..n {
+        let name = format!("{}.png", (b'a' + i as u8) as char);
+        image::RgbImage::from_pixel(4, 2, image::Rgb([10, 20, 30]))
+            .save(paths.default_wallpaper_dir.join(name))
+            .unwrap();
+    }
+    (tmp, paths)
 }
 
 pub fn ready() -> DependencyStatus {
