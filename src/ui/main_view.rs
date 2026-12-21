@@ -21,6 +21,8 @@ pub struct MainView {
     pub model: Entity<ClientModel>,
     pub scroll: ScrollHandle,
     sidebar: Entity<Sidebar>,
+    /// Root focus target so Tab works before anything has focus.
+    focus: gpui::FocusHandle,
     /// Renderer `setBusy`: a command sent from this window is awaiting its reply.
     pub busy: bool,
     /// The busy command is a shuffle (`Shuffle Now` reads `Shuffling...`).
@@ -46,6 +48,7 @@ impl MainView {
         let mut view = Self {
             model,
             sidebar,
+            focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             busy: false,
             shuffling: false,
@@ -55,6 +58,7 @@ impl MainView {
         };
         // `DOMContentLoaded` -> `getAppState`: busy until the first reply.
         view.run(Command::Refresh, None, false, cx);
+        window.focus(&view.focus, cx);
         view
     }
 
@@ -222,6 +226,14 @@ impl Render for MainView {
             .flex()
             .flex_col()
             .bg(BG_BASE)
+            .track_focus(&self.focus)
+            // Tab / Shift+Tab walk the tab stops in tree order (the DOM order of the page).
+            .on_key_down(|ev, window, cx| {
+                if ev.keystroke.key == "tab" {
+                    if ev.keystroke.modifiers.shift { window.focus_prev(cx) } else { window.focus_next(cx) }
+                    cx.stop_propagation();
+                }
+            })
             .text_color(TEXT_MAIN)
             .font(ui_font())
             .text_size(rem(1.0))

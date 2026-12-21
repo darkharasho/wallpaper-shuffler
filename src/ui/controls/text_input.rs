@@ -159,7 +159,7 @@ impl EventEmitter<InputEvent> for TextInput {}
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -334,6 +334,9 @@ impl TextInput {
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = self.accept(text);
         let range = self.marked_range.take().unwrap_or(self.selected_range.clone());
+        if text.is_empty() && range.is_empty() {
+            return;
+        }
         self.edit(range, &text, cx);
     }
 
@@ -862,6 +865,7 @@ impl gpui::Render for TextInput {
             .overflow_hidden()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle(cx))
+            .tab_stop(true)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

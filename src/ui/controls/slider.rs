@@ -51,7 +51,7 @@ impl Slider {
             min,
             max,
             dragging: false,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             bounds: Bounds::default(),
             grab_dx: 0.0,
             start: value,

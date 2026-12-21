@@ -57,7 +57,7 @@ impl<T: Copy + PartialEq + 'static> Select<T> {
             value,
             open: false,
             highlighted: 0,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             bounds: Bounds::default(),
             id: id.into(),
         }
@@ -109,7 +109,13 @@ impl<T: Copy + PartialEq + 'static> Select<T> {
                     }
                     return true;
                 }
-                "escape" | "tab" => self.open = false,
+                "escape" => self.open = false,
+                // Tab closes the popup and moves on.
+                "tab" => {
+                    self.open = false;
+                    cx.notify();
+                    return false;
+                }
                 _ => return false,
             }
             cx.notify();
@@ -267,21 +273,22 @@ impl<T: Copy + PartialEq + 'static> Render for Select<T> {
                         .bottom(px(0.))
                         .w(px(24.)),
                     )
-                    .child(
-                        canvas(
-                            {
-                                let view = view.clone();
-                                move |b, _, cx| {
-                                    view.update(cx, |s, _| s.bounds = b);
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    ),
+
+            )
+.child(
+                canvas(
+                    {
+                        let view = view.clone();
+                        move |b, _, cx| {
+                            view.update(cx, |s, _| s.bounds = b);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
             .children(popup)
     }

@@ -261,6 +261,9 @@ fn toggle_row(
     let on_toggle = std::rc::Rc::new(on_toggle);
     div()
         .id(id)
+        .focusable()
+        .tab_stop(true)
+        // GPUI turns Space/Enter on a focused element into a click, which toggles.
         .mt(px(if first { 0. } else { 16. }))
         .flex()
         .justify_between()
@@ -286,7 +289,15 @@ fn toggle_row(
                 .child(div().text_size(px(12.8)).line_height(px(12.8 * 1.3)).text_color(TEXT_FAINT).child(hint)),
         )
         // The row owns the click; the switch just shows the state.
-        .child(switch(SharedString::from(format!("{id}-switch")), checked, |_, _, _| {}))
+        // Chromium's default checkbox margin: 3px 3px 3px 4px.
+        .child(
+            div()
+                .flex_none()
+                .ml(px(4.))
+                .mr(px(3.))
+                .my(px(3.))
+                .child(switch(SharedString::from(format!("{id}-switch")), checked, |_, _, _| {})),
+        )
 }
 
 /// `label.field` holding a select: caption, then the box.
