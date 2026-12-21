@@ -118,10 +118,12 @@ fn dashed_border(color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
-            let (w, h) = (f32::from(b.size.width) - 1.0, f32::from(b.size.height) - 1.0);
+            // Chromium snaps the box to whole pixels (125.2 -> 125); a fractional edge would smear.
+            let (w, h) = (f32::from(b.size.width).round() - 1.0, f32::from(b.size.height).round() - 1.0);
             let outline = rounded_rect_outline(w, h, 7.5);
             let mut path = gpui::PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(2.)]);
-            let at = |p: &Pt| point(b.origin.x + px(0.5 + p.0), b.origin.y + px(0.5 + p.1));
+            let (ox, oy) = (b.origin.x.round(), b.origin.y.round());
+            let at = |p: &Pt| point(ox + px(0.5 + p.0), oy + px(0.5 + p.1));
             path.move_to(at(&outline[0]));
             for p in &outline[1..] {
                 path.line_to(at(p));
@@ -132,10 +134,12 @@ fn dashed_border(color: gpui::Rgba) -> impl IntoElement {
             }
         },
     )
+    // The parent's transparent 1 px border makes `size_full` the padding box; cover the border box.
     .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+    .top(px(-1.))
+    .left(px(-1.))
+    .right(px(-1.))
+    .bottom(px(-1.))
 }
 
 pub struct Gallery {
@@ -382,7 +386,7 @@ impl Render for Gallery {
                 .w(px(geo.card_w))
                 .px(px(40.))
                 // GPUI sets plain text 1 px lower than Chromium (measured).
-                .pt(px(39.))
+                .pt(px(38.))
                 .pb(px(41.))
                 .text_center()
                 .text_color(TEXT_MUTED)
@@ -470,10 +474,20 @@ impl Render for Gallery {
                 .relative()
                 .w_full()
                 .h(px(grid_height(rows, geo.row_h, GRID_GAP)))
-                // `contain: layout paint` clips the lift and the glow at the grid's edge.
-                .overflow_hidden()
-                .child(measure)
-                .children(cards)
+                .child(
+                    // `contain: layout paint` clips the lift and the glow at the grid's edge. GPUI
+                    // rounds the clip down to a whole pixel, which would shave the last column's
+                    // right border, so the clip reaches 2 px past the grid.
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .bottom_0()
+                        .right(px(-2.))
+                        .overflow_hidden()
+                        .child(measure)
+                        .children(cards),
+                )
                 .into_any_element()
         };
 
