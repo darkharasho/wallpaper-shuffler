@@ -22,3 +22,25 @@ Observations:
 ## Decision
 
 **Model B needed.** (b) is far above 30 MB even with `--trim`. Model A is not viable with a single GPUI process.
+
+# Fidelity differences (Task 15, Electron v2.2.0 vs the Rust window)
+
+Side-by-side captures of 20 window states are in `fidelity/<state>-{electron,rust}.png` (1380x920, same fixtures: 24 images, isolated HOME under `/tmp`). Captured with `scripts/headless/fidelity.sh` (Electron under Xwayland; Rust under Wayland where no input is needed, under Xwayland otherwise, those Rust images are shifted 2 px left so they line up with Electron). `magick compare -metric AE -fuzz 2%` gives about 0.5-1.2 % differing pixels in every pair; almost all of that is text (GPUI greyscale glyphs carry 15-25 % more ink than Chromium's) and the 1 px row/column rounding below.
+
+Known differences, accepted:
+- Version string (v2.2.0 / v3.0.0); the pill sits 2-3 px further right in Rust because of it.
+- Dependency copy: Electron "Install qdbus and ImageMagick (`magick`) to apply wallpapers", Rust "Waiting for the KDE Plasma shell on D-Bus to apply wallpapers".
+- Hover and focus colour changes are instant (Chromium fades them over 0.15 s); only the switch animates.
+- Error toasts lack Electron's "Error invoking remote method 'apply-wallpaper': Error: " prefix.
+- Pill default tooltip is "Check GitHub releases for updates".
+- Greyscale text ink (above), plain text 1 px low in some rows.
+- Enter also toggles a focused switch; gallery cards show a placeholder until the display-size thumbnail decodes.
+- Harness: Electron's viewport is 1379 px wide in the 1380 px frame, Rust's 1380. The third and fourth card columns, the page scrollbar and the right-aligned header buttons sit 1 px further right in Rust, and a third card row can land 1 px lower (fractional row pitch 203.5 vs 203.6 rounds differently).
+- Caret blink phase differs between shots (text fields).
+
+Fixed in this task (each its own commit):
+- One wheel notch scrolled 72 px; Chromium scrolls 120 px (3 lines of 40 px).
+- Box-shadow blur: GPUI's `blur_radius` is the gaussian sigma, CSS blur is 2 sigma, so every glow (primary button, active card, logo dot, switch, slider thumb, card hover) was twice as wide. The button hover glow now matches along its whole falloff.
+- The last card column lost its right border and rounded corners (the grid clip was rounded down to a whole pixel).
+- Empty-state dashed box was 1 px inside Electron's on every side, 1 px taller, and its text 1 px low.
+- Sampled colours/sizes of the select popup, the number spinner, the clear button and the pill tooltip against the pairs: all matched, nothing to feed back into Tasks 12-14.
