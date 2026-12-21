@@ -1,6 +1,7 @@
 //! Plasma wallpaper control over D-Bus (`org.kde.PlasmaShell.evaluateScript`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 use zbus::blocking::Connection;
 
 pub const READY_MESSAGE: &str = "Ready for KDE Plasma dual-screen control";
@@ -26,8 +27,14 @@ pub fn desktop_script(left_url: &str, right_url: &str) -> String {
     )
 }
 
+type Op<T> = Arc<dyn Fn(&Connection) -> zbus::Result<T> + Send + Sync>;
+
+/// Upper bound for one D-Bus operation (connect + call).
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct PlasmaDesktop {
     address: Option<String>,
+    timeout: Duration,
     conn: Mutex<Option<Connection>>,
 }
 
@@ -35,6 +42,7 @@ impl PlasmaDesktop {
     pub fn new() -> Self {
         Self {
             address: None,
+            timeout: CALL_TIMEOUT,
             conn: Mutex::new(None),
         }
     }
@@ -43,48 +51,81 @@ impl PlasmaDesktop {
     pub fn with_address(addr: String) -> Self {
         Self {
             address: Some(addr),
-            conn: Mutex::new(None),
+            ..Self::new()
         }
     }
 
-    fn connect(&self) -> Result<Connection, String> {
-        let r = match &self.address {
-            None => Connection::session(),
-            Some(a) => {
-                zbus::blocking::connection::Builder::address(a.as_str()).and_then(|b| b.build())
-            }
-        };
+    /// Overrides the per-operation timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    fn connect(address: Option<&str>, timeout: Duration) -> Result<Connection, String> {
+        let r = match address {
+            None => zbus::blocking::connection::Builder::session(),
+            Some(a) => zbus::blocking::connection::Builder::address(a),
+        }
+        .and_then(|b| b.method_timeout(timeout).build());
         r.map_err(|e| format!("Unable to connect to D-Bus: {e}"))
     }
 
-    /// Runs `f` on the cached connection (opening it lazily). On error the
-    /// connection is dropped and the call retried once on a fresh one.
-    fn with_conn<T>(&self, f: impl Fn(&Connection) -> zbus::Result<T>) -> Result<T, String> {
-        let mut guard = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let mut last = String::new();
-        for _ in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.connect()?);
+    /// One attempt on a worker thread, bounded by `self.timeout`. The cached
+    /// connection is taken out of the mutex for the duration (never held across
+    /// the wait) and only put back on success; on timeout or error it is dropped.
+    fn attempt<T: Send + 'static>(&self, f: &Op<T>) -> Result<T, (String, bool)> {
+        let cached = self.conn.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let (tx, rx) = mpsc::channel();
+        let (f, address, timeout) = (f.clone(), self.address.clone(), self.timeout);
+        std::thread::spawn(move || {
+            let conn = match cached {
+                Some(c) => c,
+                None => match Self::connect(address.as_deref(), timeout) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err((e, false)));
+                        return;
+                    }
+                },
+            };
+            let r = match f(&conn) {
+                Ok(v) => Ok((v, conn)),
+                Err(e) => Err((e.to_string(), matches!(e, zbus::Error::InputOutput(_)))),
+            };
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(self.timeout) {
+            Ok(Ok((v, conn))) => {
+                *self.conn.lock().unwrap_or_else(|p| p.into_inner()) = Some(conn);
+                Ok(v)
             }
-            match f(guard.as_ref().expect("connection set")) {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    last = e.to_string();
-                    *guard = None;
-                }
-            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(("timed out waiting for D-Bus reply".to_string(), false)),
         }
-        Err(last)
+    }
+
+    /// Runs `f` on a lazily opened connection. Retries once on a fresh
+    /// connection only for transport errors, not D-Bus error replies or timeouts.
+    fn with_conn<T: Send + 'static>(
+        &self,
+        f: impl Fn(&Connection) -> zbus::Result<T> + Send + Sync + 'static,
+    ) -> Result<T, String> {
+        let f: Op<T> = Arc::new(f);
+        match self.attempt(&f) {
+            Err((_, true)) => self.attempt(&f).map_err(|(e, _)| e),
+            r => r.map_err(|(e, _)| e),
+        }
     }
 
     fn evaluate(&self, script: &str) -> Result<String, String> {
-        self.with_conn(|c| {
+        let script = script.to_string();
+        self.with_conn(move |c| {
             let msg = c.call_method(
                 Some(SHELL_NAME),
                 "/PlasmaShell",
                 Some("org.kde.PlasmaShell"),
                 "evaluateScript",
-                &(script,),
+                &(script.as_str(),),
             )?;
             msg.body().deserialize::<String>()
         })
@@ -157,6 +198,24 @@ mod tests {
         assert_eq!(s.message, NOT_READY_MESSAGE);
         let e = d.apply("file:///l.png", "file:///r.png").unwrap_err();
         assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn unresponsive_bus_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("bus");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let _acceptor = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            std::thread::sleep(Duration::from_secs(5));
+            drop(held);
+        });
+        let d = PlasmaDesktop::with_address(format!("unix:path={}", sock.display()))
+            .with_timeout(Duration::from_millis(300));
+        let t = std::time::Instant::now();
+        assert!(d.apply("file:///l.png", "file:///r.png").is_err());
+        assert!(!d.status().ready);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     /// Manual: applies a split wallpaper to the real session, reads back, restores.
