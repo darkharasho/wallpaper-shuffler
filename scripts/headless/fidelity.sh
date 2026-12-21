@@ -4,8 +4,9 @@
 #   WS_APP=rust     WS_STATES="..."            scripts/headless/run.sh fid-rw --plasma scripts/headless/fidelity.sh        # Wayland
 #   WS_APP=rust     WS_STATES="..."            scripts/headless/run.sh fid-rx --x11 --plasma scripts/headless/fidelity.sh  # xdotool (WS_DX=2)
 # States: empty full bottom search search-none rotate nodeps updates hover popup error (probe = wheel steps).
+# Every Electron state parks the pointer on empty space first (it starts over a card).
 # Compare: Rust under Xwayland draws ~2 px right (WS_DX=2); shift it left 2 px before `magick compare`.
-# Every state starts a fresh app on a fresh isolated HOME and writes <state>*.png into $WS_OUT.
+# Every state starts a fresh app on a fresh isolated HOME (/tmp/wsfid-<state>) and writes <state>*.png into $WS_OUT.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$ROOT/scripts/headless"
@@ -123,6 +124,7 @@ for name in ${WS_STATES:?}; do
           [ -n "$lp" ] && break; sleep 0.2
         done
         tr '\0' '\n' <"/proc/${lp:-0}/environ" 2>/dev/null | grep -qx "HOME=$T" || { echo "CDP port not ours" >&2; exit 1; }
+        park
         node "$HERE/cdp-pill.mjs" "$PORT" watch "$WS_SHOT" "$WS_OUT/$name" "Checking..." "Downloading..." "57%" "Restart to update" >"$WS_OUT/$name.cdp.log" 2>&1
       else
         NOWAIT=1 start_app $name
