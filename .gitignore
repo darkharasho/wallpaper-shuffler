@@ -7,3 +7,5 @@ build/
 .cache/
 .env
 dist_out/graphify-out/
+
+target/
