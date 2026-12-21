@@ -14,6 +14,13 @@ if [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
 HOME=$T WALLPAPER_SHUFFLER_FAKE_UPDATES=1 "$BIN" >"$WS_OUT/daemon.log" 2>&1 &
 DAEMON=$!
 t0=$(date +%s.%N)
+# Window processes started by this script (own HOME), never the owner's.
+mine() {
+  local p
+  for p in $(pgrep -f -- "$BIN --window"); do
+    if tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "HOME=$T"; then echo "$p"; fi
+  done
+}
 shot() {  # shot <seconds after start> <name>
   local now wait
   now=$(date +%s.%N)
@@ -28,7 +35,7 @@ shot 5.3 s4
 shot 6.5 s5
 shot 8.5 s6
 echo "daemon pid $DAEMON; window processes:"
-pgrep -af -- "--window" | grep "$BIN" || true
+echo "$(mine)"
 
 if [ -n "${DISPLAY:-}" ]; then
   # Hover states (pill at about x=300, close button at 1352).
@@ -39,7 +46,7 @@ if [ -n "${DISPLAY:-}" ]; then
   # X11 variant: close via the titlebar X, the daemon must survive, a second launch reopens.
   xdotool mousemove $((1380 - 12 - 16)) 24 click 1
   sleep 1.5
-  if pgrep -f -- "$BIN --window" >/dev/null; then echo "FAIL: window process still running after close"; else echo "PASS: window process exited"; fi
+  if [ -n "$(mine)" ]; then echo "FAIL: window process still running after close"; else echo "PASS: window process exited"; fi
   # Until the tray exists (Task 16) the daemon deliberately exits with its window; with a tray it
   # must stay up and a second launch must open a new window.
   if kill -0 "$DAEMON" 2>/dev/null; then echo "daemon still running after close (tray present)"; else echo "daemon exited with the window (expected until Task 16 adds the tray)"; fi
@@ -47,16 +54,16 @@ if [ -n "${DISPLAY:-}" ]; then
   HOME=$T WALLPAPER_SHUFFLER_FAKE_UPDATES=1 "$BIN" >"$WS_OUT/second.log" 2>&1 &
   SECOND=$!
   sleep 3
-  if pgrep -f -- "$BIN --window" >/dev/null; then echo "PASS: a fresh launch opens a window"; else echo "FAIL: no window after a fresh launch"; fi
+  if [ -n "$(mine)" ]; then echo "PASS: a fresh launch opens a window"; else echo "FAIL: no window after a fresh launch"; fi
   /usr/bin/python3 -I "$WS_SHOT" "$WS_OUT/reopened.png"
   DAEMON=$SECOND
 fi
 # kill -9 the daemon: the window process must exit within 1 s.
-if pgrep -f -- "$BIN --window" >/dev/null; then
+if [ -n "$(mine)" ]; then
   kill -9 "$DAEMON"
   sleep 1
-  if pgrep -f -- "$BIN --window" >/dev/null; then echo "FAIL: window outlived the daemon"; else echo "PASS: window exited within 1s of daemon kill -9"; fi
+  if [ -n "$(mine)" ]; then echo "FAIL: window outlived the daemon"; else echo "PASS: window exited within 1s of daemon kill -9"; fi
 fi
-pkill -f -- "$BIN --window" 2>/dev/null
+kill $(mine) 2>/dev/null
 kill "$DAEMON" 2>/dev/null
 exit 0

@@ -108,6 +108,6 @@ impl Render for MainView {
                     )
                     .child(page_scrollbar(&self.scroll)),
             )
-            .children(resize_edges(window))
+            .children(resize_edges(window, overflowing))
     }
 }

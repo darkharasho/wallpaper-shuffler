@@ -88,7 +88,12 @@ impl CoreClient {
                             return;
                         }
                     }
-                    Ok(None) | Err(_) => {
+                    Ok(None) => {
+                        let _ = tx.send_blocking(ClientEvent::Closed);
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("wallpaper-shuffler: lost the daemon connection: {e}");
                         let _ = tx.send_blocking(ClientEvent::Closed);
                         return;
                     }
@@ -146,6 +151,21 @@ mod tests {
         }
     }
 
+    /// Next event within 1 s, so a regression fails instead of hanging.
+    fn recv_within(rx: &async_channel::Receiver<ClientEvent>) -> ClientEvent {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => return ev,
+                Err(async_channel::TryRecvError::Closed) => panic!("channel closed"),
+                Err(async_channel::TryRecvError::Empty) => {
+                    assert!(std::time::Instant::now() < deadline, "no event within 1s");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
     #[test]
     fn window_exits_when_socket_closes() {
         assert!(matches!(on_client_event(ClientEvent::Closed), ClientAction::Exit(0)));
@@ -182,9 +202,9 @@ mod tests {
         assert_eq!(mem, Some(memory));
         assert_eq!(client.next_id(), 1);
         assert_eq!(client.next_id(), 2);
-        let first = rx.recv_blocking().unwrap();
+        let first = recv_within(&rx);
         assert!(matches!(first, ClientEvent::Msg(DaemonMsg::Reply { id: 1, error: None })), "{first:?}");
-        let second = rx.recv_blocking().unwrap();
+        let second = recv_within(&rx);
         assert!(matches!(second, ClientEvent::Closed), "{second:?}");
         daemon.join().unwrap();
     }

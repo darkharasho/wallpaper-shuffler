@@ -3,9 +3,8 @@
 pub mod client;
 pub mod model;
 
-use std::cell::Cell;
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
 use gpui::{
@@ -19,6 +18,9 @@ use crate::core::paths::Paths;
 use crate::ipc::instance::{runtime_dir, socket_path};
 use crate::ipc::proto::{BoundsView, WindowMemory};
 use crate::ui::main_view::MainView;
+
+/// Exit status of the process; set before `cx.quit()`.
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
 pub const DEFAULT_SIZE: (f32, f32) = (1380.0, 920.0);
 pub const MIN_SIZE: (f32, f32) = (1080.0, 760.0);
@@ -46,8 +48,6 @@ pub fn run() -> ExitCode {
             };
         }
     };
-    let code = Rc::new(Cell::new(0i32));
-    let exit_code = code.clone();
     gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         let model = cx.new(|_| ClientModel::new(client, snapshot));
         let memory = memory.unwrap_or_default();
@@ -67,7 +67,7 @@ pub fn run() -> ExitCode {
                         });
                     }
                     ClientAction::Exit(c) => {
-                        exit_code.set(c);
+                        EXIT_CODE.store(c, Ordering::Relaxed);
                         if lost {
                             model.update(cx, |m, cx| m.connection_lost(cx));
                         }
@@ -79,7 +79,7 @@ pub fn run() -> ExitCode {
         })
         .detach();
     });
-    ExitCode::from(code.get() as u8)
+    ExitCode::from(EXIT_CODE.load(Ordering::Relaxed) as u8)
 }
 
 /// Bounds of the window to restore or the centred default.
@@ -135,6 +135,7 @@ pub fn open_main_window(cx: &mut App, model: Entity<ClientModel>, memory: &Windo
     cx.spawn(async move |cx| {
         if let Err(e) = opening.await {
             eprintln!("wallpaper-shuffler: cannot open the window: {e}");
+            EXIT_CODE.store(1, Ordering::Relaxed);
             cx.update(|cx| cx.quit());
         }
     })

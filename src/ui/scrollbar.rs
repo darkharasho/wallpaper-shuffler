@@ -1,5 +1,14 @@
-//! The page scrollbar: Chromium's classic 8px bar with a transparent track and a rounded thumb
-//! (`::-webkit-scrollbar` in `style.css`).
+//! The page scrollbar, matching what Electron v2.2.0 actually renders. `style.css` sets
+//! `scrollbar-color` and `scrollbar-width: thin` on `:root`, which current Chromium lets override
+//! the `::-webkit-scrollbar` rules. Measured headlessly in the 1380x920 reference with 24 images:
+//! - layout width reserved while overflowing: 15 px (track), content box shrinks by that much;
+//! - transparent track; arrow buttons 15 px tall at both ends with a 7x4 px filled triangle
+//!   (rows of 1/3/5/7 px) 6 px below the top button's top and 4 px below the bottom button's top, colour = idle thumb colour (51,51,51), no
+//!   visible hover change;
+//! - thumb: 11 px wide, inset 2 px each side, square corners, starts below the top arrow and ends
+//!   above the bottom arrow, idle rgba(255,255,255,0.2) = (51,51,51), hovered (225,225,226);
+//! - not measurable in the reference: minimum thumb length (20 px assumed), pressed colour
+//!   (the hover colour is used), key-repeat on the arrows (single 40 px step per click).
 
 use gpui::{
     Bounds, DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -7,9 +16,18 @@ use gpui::{
 };
 
 use super::theme::rgba;
+use gpui::{PathBuilder, Rgba};
 
-pub const WIDTH: f32 = 8.0;
+pub const WIDTH: f32 = 15.0;
+/// Height of each arrow button.
+pub const ARROW: f32 = 15.0;
+const THUMB_W: f32 = 11.0;
+const THUMB_INSET: f32 = 2.0;
 const MIN_THUMB: f32 = 20.0;
+/// Scroll distance of one arrow click (Chromium's line step).
+const STEP: f32 = 40.0;
+const THUMB_IDLE: Rgba = rgba(255, 255, 255, 0.2);
+const THUMB_HOVER: Rgba = Rgba { r: 225.0 / 255.0, g: 225.0 / 255.0, b: 226.0 / 255.0, a: 1.0 };
 
 #[derive(Default)]
 struct DragState {
@@ -40,26 +58,42 @@ pub fn page_scrollbar(handle: &ScrollHandle) -> impl IntoElement {
             if max <= 0.0 {
                 return;
             }
-            let track_h = f32::from(bounds.size.height);
+            // The thumb runs between the two arrow buttons.
+            let track = Bounds::new(
+                point(bounds.origin.x, bounds.origin.y + px(ARROW)),
+                size(bounds.size.width, bounds.size.height - px(2. * ARROW)),
+            );
+            let track_h = f32::from(track.size.height);
             let offset = (-f32::from(handle.offset().y)).clamp(0.0, max);
             let (top, height) = thumb_metrics(track_h, max, offset);
             let thumb = Bounds::new(
-                point(bounds.origin.x, bounds.origin.y + px(top)),
-                size(bounds.size.width, px(height)),
+                point(track.origin.x + px(THUMB_INSET), track.origin.y + px(top)),
+                size(px(THUMB_W), px(height)),
             );
             let (hover, dragging) = {
                 let s = state.read(cx);
                 (s.hover, s.grab.is_some())
             };
-            let alpha = if hover || dragging { 0.25 } else { 0.15 };
-            window.paint_quad(gpui::quad(
-                thumb,
-                px(4.),
-                rgba(255, 255, 255, alpha),
-                0.,
-                gpui::transparent_black(),
-                gpui::BorderStyle::default(),
-            ));
+            let color: Rgba = if hover || dragging { THUMB_HOVER } else { THUMB_IDLE };
+            window.paint_quad(gpui::fill(thumb, color));
+            // Arrow glyphs: 7 px wide, 4 px tall, centred in their buttons.
+            let cx_mid = bounds.origin.x + bounds.size.width / 2.0;
+            let tri = |top_y: Pixels, up: bool| {
+                let (tip, base) = if up { (top_y, top_y + px(4.)) } else { (top_y + px(4.), top_y) };
+                let mut b = PathBuilder::fill();
+                b.move_to(point(cx_mid, tip));
+                b.line_to(point(cx_mid + px(3.5), base));
+                b.line_to(point(cx_mid - px(3.5), base));
+                b.close();
+                b.build().ok()
+            };
+            // Chromium puts the glyphs 6 px below the top and 4 px below the bottom button's top.
+            if let Some(p) = tri(bounds.origin.y + px(6.), true) {
+                window.paint_path(p, THUMB_IDLE);
+            }
+            if let Some(p) = tri(bounds.origin.y + bounds.size.height - px(ARROW) + px(4.), false) {
+                window.paint_path(p, THUMB_IDLE);
+            }
 
             let h = handle.clone();
             let st = state.clone();
@@ -71,14 +105,19 @@ pub fn page_scrollbar(handle: &ScrollHandle) -> impl IntoElement {
                     return;
                 }
                 cx.stop_propagation();
-                if thumb.contains(&ev.position) {
+                let cur = h.offset();
+                let limit = -h.max_offset().y;
+                if ev.position.y < bounds.origin.y + px(ARROW) {
+                    h.set_offset(point(cur.x, (cur.y + px(STEP)).clamp(limit, px(0.))));
+                } else if ev.position.y > bounds.origin.y + bounds.size.height - px(ARROW) {
+                    h.set_offset(point(cur.x, (cur.y - px(STEP)).clamp(limit, px(0.))));
+                } else if thumb.contains(&ev.position) {
                     st.update(cx, |s, _| s.grab = Some(ev.position.y - thumb.origin.y));
                 } else {
                     // Track click: one viewport up or down, like a classic scrollbar.
                     let page = bounds.size.height;
-                    let cur = h.offset();
                     let down = ev.position.y > thumb.origin.y;
-                    let y = (cur.y + if down { -page } else { page }).clamp(-h.max_offset().y, px(0.));
+                    let y = (cur.y + if down { -page } else { page }).clamp(limit, px(0.));
                     h.set_offset(point(cur.x, y));
                 }
                 window.refresh();
@@ -101,7 +140,7 @@ pub fn page_scrollbar(handle: &ScrollHandle) -> impl IntoElement {
                         return;
                     }
                     let room = (track_h - height).max(1.0);
-                    let want = f32::from(ev.position.y - grab - bounds.origin.y);
+                    let want = f32::from(ev.position.y - grab - track.origin.y);
                     let frac = (want / room).clamp(0.0, 1.0);
                     let cur = h.offset();
                     h.set_offset(point(cur.x, px(-max * frac)));

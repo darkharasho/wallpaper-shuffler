@@ -15,6 +15,8 @@ use crate::ipc::proto::UpdaterView;
 
 /// Width of the invisible resize band along each edge (client-side decorations).
 const EDGE: f32 = 5.0;
+/// Title bar height: 48 content + 1 border.
+const TITLEBAR_H: f32 = 49.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillClass {
@@ -262,8 +264,9 @@ pub fn titlebar(
 }
 
 /// Invisible resize bands along the window edges (client-side decorations). Render last so they
-/// sit above the content.
-pub fn resize_edges(window: &Window) -> Option<AnyElement> {
+/// sit above the content. While the page scrollbar shows, the scrollbar wins the right edge: the right
+/// band only covers the title bar and the bottom-right corner shrinks to 5 px.
+pub fn resize_edges(window: &Window, scrollbar_active: bool) -> Option<AnyElement> {
     let Decorations::Client { tiling } = window.window_decorations() else {
         return None;
     };
@@ -292,7 +295,11 @@ pub fn resize_edges(window: &Window) -> Option<AnyElement> {
                 d.child(band("rz-l", ResizeEdge::Left, CursorStyle::ResizeLeftRight).left_0().top(c).bottom(c).w(e))
             })
             .when(!tiling.right, |d| {
-                d.child(band("rz-r", ResizeEdge::Right, CursorStyle::ResizeLeftRight).right_0().top(c).bottom(c).w(e))
+                d.child(if scrollbar_active {
+                    band("rz-r", ResizeEdge::Right, CursorStyle::ResizeLeftRight).right_0().top(c).h(px(TITLEBAR_H) - c).w(e)
+                } else {
+                    band("rz-r", ResizeEdge::Right, CursorStyle::ResizeLeftRight).right_0().top(c).bottom(c).w(e)
+                })
             })
             .when(!(tiling.top || tiling.left), |d| {
                 d.child(band("rz-tl", ResizeEdge::TopLeft, CursorStyle::ResizeUpLeftDownRight).top_0().left_0().size(c))
@@ -304,7 +311,7 @@ pub fn resize_edges(window: &Window) -> Option<AnyElement> {
                 d.child(band("rz-bl", ResizeEdge::BottomLeft, CursorStyle::ResizeUpRightDownLeft).bottom_0().left_0().size(c))
             })
             .when(!(tiling.bottom || tiling.right), |d| {
-                d.child(band("rz-br", ResizeEdge::BottomRight, CursorStyle::ResizeUpLeftDownRight).bottom_0().right_0().size(c))
+                d.child(band("rz-br", ResizeEdge::BottomRight, CursorStyle::ResizeUpLeftDownRight).bottom_0().right_0().size(if scrollbar_active { e } else { c }))
             })
             .into_any_element(),
     )
