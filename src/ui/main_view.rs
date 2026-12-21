@@ -3,13 +3,14 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, relative,
+    App, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px, relative,
 };
 
 use super::geometry::shell_padding_x;
 use super::hero::{STATUS_MS, StatusKind, StatusModel, hero, status_line};
 use super::scrollbar::{self, page_scrollbar};
+use super::sidebar::{self, Sidebar};
 use super::theme::{BG_BASE, TEXT_MAIN, rem, ui_font};
 use super::titlebar::{resize_edges, titlebar};
 use crate::ipc::proto::{Command, WindowMemory};
@@ -19,6 +20,7 @@ use crate::window::model::ClientModel;
 pub struct MainView {
     pub model: Entity<ClientModel>,
     pub scroll: ScrollHandle,
+    sidebar: Entity<Sidebar>,
     /// Renderer `setBusy`: a command sent from this window is awaiting its reply.
     pub busy: bool,
     /// The busy command is a shuffle (`Shuffle Now` reads `Shuffling...`).
@@ -32,12 +34,18 @@ pub struct MainView {
 const UNEXPECTED: &str = "Unexpected failure";
 
 impl MainView {
-    pub fn new(model: Entity<ClientModel>, memory: &WindowMemory, cx: &mut Context<Self>) -> Self {
+    pub fn new(model: Entity<ClientModel>, memory: &WindowMemory, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         // Task 14 restores `memory.search` and `memory.scroll_y`.
         let _ = memory;
+        let weak = cx.weak_entity();
+        let sidebar = {
+            let model = model.clone();
+            cx.new(|cx| Sidebar::new(weak, model, window, cx))
+        };
         let mut view = Self {
             model,
+            sidebar,
             scroll: ScrollHandle::new(),
             busy: false,
             shuffling: false,
@@ -65,24 +73,46 @@ impl MainView {
         .detach();
     }
 
+    /// Previous / Next.
+    pub fn run_cycle(&mut self, direction: i64, ok: &'static str, cx: &mut Context<Self>) {
+        if !self.busy {
+            self.run(Command::Cycle { direction }, Some(ok), false, cx);
+        }
+    }
+
     /// `setBusy(true)` + `syncState`: send `cmd`, show `ok` (or the error) when the reply arrives.
     fn run(&mut self, cmd: Command, ok: Option<&'static str>, shuffling: bool, cx: &mut Context<Self>) {
-        self.busy = true;
-        self.shuffling = shuffling;
+        self.dispatch(cmd, ok, shuffling, true, cx).detach();
+    }
+
+    /// `syncState` without necessarily `setBusy` (`updateSettings` does not dim the buttons).
+    /// The returned task finishes after the status line has been updated.
+    pub fn dispatch(
+        &mut self,
+        cmd: Command,
+        ok: Option<&'static str>,
+        shuffling: bool,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if busy {
+            self.busy = true;
+            self.shuffling = shuffling;
+        }
         cx.notify();
         let task = self.model.update(cx, |m, cx| m.command(cmd, cx));
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
-                v.shuffling = false;
+                if busy {
+                    v.busy = false;
+                    v.shuffling = false;
+                }
                 match result {
-                    Ok(()) => {
-                        match ok {
-                            Some(m) => v.show_status(m, StatusKind::Success, cx),
-                            None => cx.notify(),
-                        }
-                    }
+                    Ok(()) => match ok {
+                        Some(m) => v.show_status(m, StatusKind::Success, cx),
+                        None => cx.notify(),
+                    },
                     Err(e) => {
                         let e = if e.is_empty() { UNEXPECTED.to_string() } else { e };
                         v.show_status(e, StatusKind::Error, cx);
@@ -90,7 +120,6 @@ impl MainView {
                 }
             });
         })
-        .detach();
     }
 
     /// `Choose Folder`: the portal runs in this process; a cancel does nothing.
@@ -249,7 +278,16 @@ impl Render for MainView {
                                             }
                                         }),
                                     ))
-                                    .children(status.map(|(m, k)| status_line(m, k))),
+                                    .children(status.map(|(m, k)| status_line(m, k)))
+                                    .child(
+                                        // `.layout`: sidebar column, then the gallery (Task 14).
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(40.))
+                                            .child(div().w(px(sidebar::WIDTH)).flex_none().child(self.sidebar.clone()))
+                                            .child(div().flex_1()),
+                                    ),
                             ),
                     )
                     .child(page_scrollbar(&self.scroll)),

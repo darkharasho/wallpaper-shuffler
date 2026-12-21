@@ -51,6 +51,7 @@ pub fn run() -> ExitCode {
     gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         // Chromium draws greyscale text; GPUI's Linux default is subpixel (colour fringes).
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
+        cx.bind_keys(crate::ui::controls::text_input::key_bindings());
         let model = cx.new(|_| ClientModel::new(client, snapshot));
         let memory = memory.unwrap_or_default();
         open_main_window(cx, model.clone(), &memory);
@@ -125,7 +126,7 @@ pub fn open_main_window(cx: &mut App, model: Entity<ClientModel>, memory: &Windo
     };
     let memory = memory.clone();
     let opening = cx.open_window(options, move |window, cx| {
-        let view = cx.new(|cx| MainView::new(model, &memory, cx));
+        let view = cx.new(|cx| MainView::new(model, &memory, window, cx));
         let closing = view.clone();
         window.on_window_should_close(cx, move |window, cx| {
             closing.update(cx, |v, cx| v.detach_and_quit(window, cx));
