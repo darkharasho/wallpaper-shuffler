@@ -46,7 +46,8 @@ fn main() -> ExitCode {
             updates_supported: fake_updates,
             // Task 16 adds the tray. Until then the harness can keep the daemon alive after the
             // window closes (re-show checks) with WALLPAPER_SHUFFLER_KEEP_ALIVE=1.
-            has_tray: std::env::var_os("WALLPAPER_SHUFFLER_KEEP_ALIVE").is_some(),
+            // TODO(Task 16): remove.
+            has_tray: std::env::var("WALLPAPER_SHUFFLER_KEEP_ALIVE").is_ok_and(|v| v == "1"),
         },
     )
 }

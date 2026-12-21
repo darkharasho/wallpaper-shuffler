@@ -5,19 +5,22 @@
 //! placed absolutely. Thumbnails go through a `LruImageCache` so decoded pixels stay bounded.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, BoxShadow, Context, Entity, FontWeight, InteractiveElement, IntoElement, ObjectFit,
+    AppContext, BoxShadow, Context, Entity, FocusHandle, Task, FontWeight, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
     WeakEntity, Window, canvas, div, img, point, px, relative,
 };
 
 use super::controls::search_input::{SearchEvent, SearchInput};
 use super::geometry::{GRID_GAP, grid_geometry, shell_padding_x, visible_rows};
-use super::image_cache::{LruImageCache, THUMB_CACHE_CAPACITY};
+use super::image_cache::{LruImageCache, THUMB_CACHE_CAPACITY, target_size};
 use super::main_view::MainView;
 use super::scrollbar;
 use super::sidebar;
@@ -146,6 +149,13 @@ pub struct Gallery {
     grid_y: Rc<Cell<Option<f32>>>,
     query: String,
     tz: jiff::tz::TimeZone,
+    /// Focus handles of the built cards, keyed by the wallpaper's path hash.
+    card_focus: HashMap<u64, FocusHandle>,
+    /// The card that had focus last frame (scrolled into view once when it changes).
+    last_focus: Option<u64>,
+    last_rows: std::ops::Range<usize>,
+    /// Debounced `malloc_trim` after scrolling or an eviction burst.
+    trim: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -180,6 +190,10 @@ impl Gallery {
             grid_y: Rc::new(Cell::new(None)),
             query: search_text.to_string(),
             tz: jiff::tz::TimeZone::system(),
+            card_focus: HashMap::new(),
+            last_focus: None,
+            last_rows: 0..0,
+            trim: None,
             _subs: subs,
         }
     }
@@ -225,7 +239,8 @@ impl Gallery {
     #[allow(clippy::too_many_arguments)]
     fn card(
         &self,
-        idx: usize,
+        key: u64,
+        focus: &FocusHandle,
         item: &WallpaperItem,
         active: bool,
         x: f32,
@@ -316,9 +331,8 @@ impl Gallery {
                     .child(card_meta(item.size, item.modified_at, &self.tz)),
             );
         div()
-            .id(("wallpaper-card", idx))
-            .focusable()
-            .tab_stop(true)
+            .id(("wallpaper-card", key))
+            .track_focus(focus)
             .absolute()
             .left(px(x))
             .top(px(y))
@@ -390,13 +404,47 @@ impl Render for Gallery {
             let top = self.grid_y.get().unwrap_or(GRID_TOP_GUESS) + f32::from(self.scroll.offset().y);
             let range = visible_rows(top, page_h, geo.row_h, GRID_GAP, rows, 1);
             let placed = place_cards(range, geo.cols, items.len(), geo.card_w, geo.row_h, GRID_GAP);
-            self.cache.update(cx, |c, _| c.ensure_capacity(placed.len()));
+            let (grid_y, max_off) = (self.grid_y.get().unwrap_or(GRID_TOP_GUESS), f32::from(self.scroll.max_offset().y));
+            // Decode at the size shown; keep the built cards plus one row.
+            let target = target_size(geo.card_w - 2.0, window.scale_factor());
+            let keep = placed.len() + geo.cols;
+            self.cache.update(cx, |c, cx| c.configure(target, keep, window, cx));
+            // Focus handles by wallpaper (not by position, so a filter never moves focus).
+            let keys: Vec<u64> = placed.iter().map(|(i, _, _)| path_key(&items[*i].path)).collect();
+            let live: HashSet<u64> = keys.iter().copied().collect();
+            self.card_focus.retain(|k, _| live.contains(k));
+            for k in &keys {
+                self.card_focus.entry(*k).or_insert_with(|| cx.focus_handle().tab_stop(true));
+            }
+            // Tab / Shift+Tab onto a card scrolls it into view so the next row gets built.
+            let focused = placed.iter().zip(&keys).find(|(_, k)| self.card_focus[*k].is_focused(window));
+            match focused {
+                Some(((_, _, y), k)) if self.last_focus != Some(*k) => {
+                    self.last_focus = Some(*k);
+                    let off = f32::from(self.scroll.offset().y);
+                    if let Some(new) = scroll_into_view(grid_y + y, geo.row_h, off, page_h, 16.0) {
+                        self.scroll.set_offset(point(px(0.), px(new.clamp(-max_off, 0.0))));
+                        cx.notify();
+                    }
+                }
+                None => self.last_focus = None,
+                _ => {}
+            }
+            // Give freed heap back to the OS shortly after the visible rows stop changing.
+            if range_changed(&mut self.last_rows, &placed, geo.cols) {
+                self.trim = Some(cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    // SAFETY: plain libc call without arguments that can be invalid.
+                    unsafe { libc::malloc_trim(0) };
+                }));
+            }
             let cards: Vec<_> = placed
                 .into_iter()
-                .map(|(i, x, y)| {
+                .zip(keys)
+                .map(|((i, x, y), k)| {
                     let item = items[i];
                     let active = current.as_deref() == Some(item.path.as_path());
-                    self.card(i, item, active, x, y, geo.card_w, geo.row_h, &*cx)
+                    self.card(k, &self.card_focus[&k], item, active, x, y, geo.card_w, geo.row_h, &*cx)
                 })
                 .collect();
             let measure = {
@@ -430,6 +478,39 @@ impl Render for Gallery {
         };
 
         div().flex().flex_col().gap(px(24.)).w_full().child(self.toolbar()).child(body)
+    }
+}
+
+/// Stable id of a wallpaper (element ids and focus handles follow the file, not the position).
+fn path_key(path: &std::path::Path) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
+/// True when the built rows differ from `last` (and records them).
+fn range_changed(last: &mut Range<usize>, placed: &[(usize, f32, f32)], cols: usize) -> bool {
+    let rows = match (placed.first(), placed.last()) {
+        (Some((a, ..)), Some((b, ..))) => a / cols.max(1)..b / cols.max(1) + 1,
+        _ => 0..0,
+    };
+    if rows == *last {
+        return false;
+    }
+    *last = rows;
+    true
+}
+
+/// The scroll offset (<= 0) that brings a card (`top`..`top + h` in page-content coordinates)
+/// fully into a viewport of `page_h` with `margin` to spare; `None` when it already is.
+pub fn scroll_into_view(top: f32, h: f32, offset: f32, page_h: f32, margin: f32) -> Option<f32> {
+    let (from, to) = (top + offset, top + h + offset);
+    if from < margin {
+        Some(-(top - margin).max(0.0))
+    } else if to > page_h - margin {
+        Some(page_h - margin - (top + h))
+    } else {
+        None
     }
 }
 
@@ -481,6 +562,18 @@ mod tests {
         // Perimeter ~ 2*(84+34) + 2*pi*8.
         let len: f32 = o.iter().zip(o.iter().cycle().skip(1)).map(|(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()).sum();
         assert!((len - (2.0 * 118.0 + 2.0 * std::f32::consts::PI * 8.0)).abs() < 1.0, "{len}");
+    }
+
+    #[test]
+    fn scroll_into_view_moves_only_when_needed() {
+        // Card at content 1000..1190, viewport 800 high.
+        assert_eq!(scroll_into_view(1000.0, 190.0, -500.0, 800.0, 16.0), None);
+        // Below the viewport: its bottom lands 16 px above the viewport's bottom.
+        assert_eq!(scroll_into_view(1000.0, 190.0, -300.0, 800.0, 16.0), Some(-406.0));
+        // Above the viewport: its top lands 16 px below the top.
+        assert_eq!(scroll_into_view(1000.0, 190.0, -1100.0, 800.0, 16.0), Some(-984.0));
+        // Near the page top it cannot scroll above 0.
+        assert_eq!(scroll_into_view(5.0, 190.0, -100.0, 800.0, 16.0), Some(0.0));
     }
 
     #[test]

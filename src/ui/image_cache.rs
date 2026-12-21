@@ -3,14 +3,14 @@
 //! every decoded thumbnail, ~0.6 MB each, for the life of the window).
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource,
-    Window, hash,
+    App, AppContext, Context, Entity, ImageCache, ImageCacheError, RenderImage, Resource, WeakEntity, Window, hash,
 };
 
-/// Thumbnails kept decoded (about 28 MB of RGBA at 512x288).
+/// Initial capacity; `configure` sets it to the built cards plus one row.
 pub const THUMB_CACHE_CAPACITY: usize = 48;
 
 /// Recency order of cache keys; the pure part of the LRU.
@@ -38,8 +38,19 @@ impl LruOrder {
         self.order.is_empty()
     }
 
-    pub fn set_capacity(&mut self, capacity: usize) {
+    /// Every key, least recent first.
+    pub fn keys(&self) -> Vec<u64> {
+        self.order.iter().copied().collect()
+    }
+
+    /// Returns the keys pushed out by a smaller capacity (least recent first).
+    pub fn set_capacity(&mut self, capacity: usize) -> Vec<u64> {
         self.capacity = capacity.max(1);
+        let mut out = Vec::new();
+        while self.order.len() > self.capacity {
+            out.extend(self.order.pop_front());
+        }
+        out
     }
 
     /// Marks `key` most recently used. Returns the key pushed out when the order is over
@@ -57,17 +68,40 @@ impl LruOrder {
     }
 }
 
+/// Decoded size for a thumbnail box `logical_w` wide (16:9): physical pixels, the width rounded
+/// up to a multiple of 16 so small layout changes keep their entries.
+pub fn target_size(logical_w: f32, scale: f32) -> (u32, u32) {
+    let w = ((logical_w * scale).ceil().max(1.0) as u32).div_ceil(16) * 16;
+    (w, (w * 9).div_ceil(16))
+}
+
+enum Entry {
+    Loading,
+    Ready(Arc<RenderImage>),
+    /// The file could not be decoded; the card keeps its placeholder.
+    Failed,
+}
+
+/// Thumbnails decoded off-thread at the size they are shown (`target`), kept in LRU order.
+/// `load` answers `None` while a decode is running and notifies the asking view when it ends.
 pub struct LruImageCache {
-    items: HashMap<u64, ImageCacheItem>,
+    me: WeakEntity<Self>,
+    entries: HashMap<u64, Entry>,
     order: LruOrder,
+    target: (u32, u32),
 }
 
 impl LruImageCache {
     pub fn new(capacity: usize, cx: &mut App) -> Entity<Self> {
-        let e = cx.new(|_| Self { items: HashMap::new(), order: LruOrder::new(capacity) });
+        let e = cx.new(|cx: &mut Context<Self>| Self {
+            me: cx.weak_entity(),
+            entries: HashMap::new(),
+            order: LruOrder::new(capacity),
+            target: (512, 288),
+        });
         cx.observe_release(&e, |cache, cx| {
-            for (_, item) in std::mem::take(&mut cache.items) {
-                if let Some(Ok(image)) = item.get() {
+            for (_, entry) in std::mem::take(&mut cache.entries) {
+                if let Entry::Ready(image) = entry {
                     cx.drop_image(image, None);
                 }
             }
@@ -76,18 +110,51 @@ impl LruImageCache {
         e
     }
 
-    /// Never evict what one frame draws: the capacity follows the number of visible cards.
-    pub fn ensure_capacity(&mut self, visible: usize) {
-        self.order.set_capacity(THUMB_CACHE_CAPACITY.max(visible));
+    fn drop_entry(&mut self, key: u64, window: &mut Window, cx: &mut App) {
+        if let Some(Entry::Ready(image)) = self.entries.remove(&key) {
+            cx.drop_image(image, Some(window));
+        }
+    }
+
+    /// The decoded size and the number of images to keep: the cards built this frame plus one
+    /// row. A new size drops every entry (they were decoded for the old one).
+    pub fn configure(&mut self, target: (u32, u32), capacity: usize, window: &mut Window, cx: &mut App) {
+        if target != self.target {
+            self.target = target;
+            self.order = LruOrder::new(self.order.capacity());
+            for (_, entry) in std::mem::take(&mut self.entries) {
+                if let Entry::Ready(image) = entry {
+                    cx.drop_image(image, Some(window));
+                }
+            }
+        }
+        for key in self.order.set_capacity(capacity) {
+            self.drop_entry(key, window, cx);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.entries.is_empty()
     }
+}
+
+/// Decodes `path` and scales it to cover `w` x `h` (never above the source), as BGRA.
+fn decode_cover(path: &Path, (w, h): (u32, u32)) -> Result<RenderImage, String> {
+    let img = image::open(path).map_err(|e| e.to_string())?;
+    let img = if w >= img.width() && h >= img.height() {
+        img
+    } else {
+        img.resize_to_fill(w, h, image::imageops::FilterType::Triangle)
+    };
+    let mut rgba = img.into_rgba8();
+    for p in rgba.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    Ok(RenderImage::new(vec![image::Frame::new(rgba)]))
 }
 
 impl ImageCache for LruImageCache {
@@ -97,14 +164,43 @@ impl ImageCache for LruImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let key = hash(resource);
-        if let Some(old) = self.order.touch(key)
-            && let Some(item) = self.items.remove(&old)
-            && let Some(Ok(image)) = item.get()
-        {
-            cx.drop_image(image, Some(window));
+        let Resource::Path(path) = resource else { return None };
+        let target = self.target;
+        let key = hash(&(path, target));
+        if let Some(old) = self.order.touch(key) {
+            self.drop_entry(old, window, cx);
         }
-        self.items.entry(key).or_insert_with(|| ImageCacheItem::new(resource, cx)).use_image(window)
+        match self.entries.get(&key) {
+            Some(Entry::Ready(image)) => return Some(Ok(image.clone())),
+            Some(_) => return None,
+            None => {}
+        }
+        self.entries.insert(key, Entry::Loading);
+        let path: PathBuf = path.to_path_buf();
+        let view = window.current_view();
+        let me = self.me.clone();
+        let decode = cx.background_spawn(async move { decode_cover(&path, target) });
+        cx.spawn(async move |cx| {
+            let result = decode.await;
+            let _ = me.update(cx, |c, _| {
+                // Evicted or reconfigured while decoding: drop the result.
+                if matches!(c.entries.get(&key), Some(Entry::Loading)) {
+                    c.entries.insert(
+                        key,
+                        match result {
+                            Ok(img) => Entry::Ready(Arc::new(img)),
+                            Err(e) => {
+                                eprintln!("wallpaper-shuffler: thumbnail decode failed: {e}");
+                                Entry::Failed
+                            }
+                        },
+                    );
+                }
+            });
+            cx.update(|cx| cx.notify(view));
+        })
+        .detach();
+        None
     }
 }
 
@@ -137,10 +233,32 @@ mod tests {
     }
 
     #[test]
+    fn lru_shrinking_capacity_evicts_least_recent() {
+        let mut lru = LruOrder::new(4);
+        for k in 1..=4 {
+            lru.touch(k);
+        }
+        lru.touch(1);
+        // Order is now 2, 3, 4, 1: shrinking to 2 pushes out 2 then 3.
+        assert_eq!(lru.set_capacity(2), vec![2, 3]);
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.set_capacity(5), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn target_is_quantised_up_and_keeps_16_9() {
+        assert_eq!(target_size(226.0, 1.0), (240, 135));
+        assert_eq!(target_size(224.0, 1.0), (224, 126));
+        assert_eq!(target_size(226.0, 2.0), (464, 261));
+        // The same card width in a slightly wider card gives the same entry size.
+        assert_eq!(target_size(226.0, 1.0), target_size(231.0, 1.0));
+    }
+
+    #[test]
     fn lru_capacity_grows_without_evicting() {
         let mut lru = LruOrder::new(1);
         lru.touch(1);
-        lru.set_capacity(3);
+        assert!(lru.set_capacity(3).is_empty());
         assert_eq!(lru.touch(2), None);
         assert_eq!(lru.touch(3), None);
         assert_eq!(lru.touch(4), Some(1));
