@@ -22,7 +22,19 @@ pub fn tracked(
     color: Hsla,
     tracking_em: f32,
 ) -> impl IntoElement {
-    Tracked { text: text.into(), size, weight, color, tracking_em }
+    tracked_lh(text, size, weight, color, tracking_em, LINE_HEIGHT_FACTOR)
+}
+
+/// `tracked` with an explicit CSS `line-height` factor (the hero `h1` uses 1.2).
+pub fn tracked_lh(
+    text: impl Into<SharedString>,
+    size: Pixels,
+    weight: FontWeight,
+    color: Hsla,
+    tracking_em: f32,
+    line_height: f32,
+) -> impl IntoElement {
+    Tracked { text: text.into(), size, weight, color, tracking_em, line_height }
 }
 
 #[derive(IntoElement)]
@@ -32,6 +44,7 @@ struct Tracked {
     weight: FontWeight,
     color: Hsla,
     tracking_em: f32,
+    line_height: f32,
 }
 
 struct Glyphs {
@@ -74,11 +87,11 @@ impl Glyphs {
 
 impl RenderOnce for Tracked {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let Tracked { text, size, weight, color, tracking_em } = self;
+        let Tracked { text, size, weight, color, tracking_em, line_height } = self;
         let glyphs = shape(window, &text, size, weight, color, tracking_em);
         let natural = glyphs.width();
         let ellipsis = Rc::new(shape(window, "\u{2026}", size, weight, color, tracking_em));
-        let line_height = size * LINE_HEIGHT_FACTOR;
+        let line_height = size * line_height;
         // The canvas may be squeezed by its flex parent; the paint closure then truncates.
         canvas(
             |_, _, _| {},
@@ -87,7 +100,8 @@ impl RenderOnce for Tracked {
                 let mut x = bounds.origin.x;
                 let mut shown: &[ShapedLine] = &glyphs.lines;
                 let mut truncated = false;
-                if natural > max + px(0.01) {
+                // Layout rounds sizes to whole pixels, so allow a pixel of slack before truncating.
+                if natural > max + px(1.0) {
                     // Keep as many graphemes as fit next to the ellipsis.
                     let room = max - ellipsis.width();
                     let mut used = px(0.);

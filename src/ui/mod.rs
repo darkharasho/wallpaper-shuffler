@@ -1,6 +1,8 @@
 //! UI building blocks shared by the window's views.
 
+pub mod controls;
 pub mod geometry;
+pub mod hero;
 pub mod main_view;
 pub mod scrollbar;
 pub mod text;

@@ -6,6 +6,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, WindowControlArea, canvas, div, point, px,
 };
 use gpui::prelude::FluentBuilder;
+use super::controls::tooltip::with_tooltip;
 
 use super::text::tracked;
 use super::theme::{
@@ -156,7 +157,7 @@ fn pill_element(
     u: &UpdaterView,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    let (label, _tooltip, class) = pill(u);
+    let (label, tooltip, class) = pill(u);
     let (text, bg, border): (Rgba, Rgba, Rgba) = match class {
         PillClass::Default | PillClass::Disabled => (TEXT_MUTED, rgba(255, 255, 255, 0.04), BORDER),
         PillClass::Checking => (TEXT_MAIN, rgba(255, 255, 255, 0.04), BORDER),
@@ -166,7 +167,7 @@ fn pill_element(
     // `.window-pill:hover` is outranked by the `#update-pill.is-ready/.is-error` rules; for
     // `is-checking` only the colour is outranked, and it already equals the hover colour.
     let hoverable = !matches!(class, PillClass::Ready | PillClass::Error);
-    div()
+    let el = div()
         .id("update-pill")
         .flex()
         .items_center()
@@ -189,7 +190,8 @@ fn pill_element(
         .on_click(on_click)
         .child(
             div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label),
-        )
+        );
+    with_tooltip(el, tooltip)
 }
 
 /// The bar: 48px of content plus the 1px bottom border.
