@@ -61,10 +61,16 @@ pub struct ApplyDone {
     pub applied_at: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsOutcome {
     pub reset_delay: bool,
     pub autostart_changed: bool,
+    /// Set when writing config.json failed; the in-memory change is kept (as v2 did).
+    pub save_error: Option<String>,
+}
+
+fn save_error(e: std::io::Error) -> String {
+    format!("Unable to save settings: {e}")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -382,18 +388,23 @@ impl Core {
         if let Some(v) = patch.autostart {
             c.autostart = v;
         }
-        let _ = config::persist(&self.config, &self.paths);
+        let save_error = config::persist(&self.config, &self.paths)
+            .err()
+            .map(save_error);
         self.refresh_library();
         SettingsOutcome {
             reset_delay,
             autostart_changed: self.config.autostart != previous_autostart,
+            save_error,
         }
     }
 
-    pub fn set_wallpaper_dir(&mut self, dir: &Path) {
+    /// The in-memory change is kept even when the save fails.
+    pub fn set_wallpaper_dir(&mut self, dir: &Path) -> Result<(), String> {
         self.config.wallpaper_dir = resolve_path(&dir.to_string_lossy(), &cwd());
-        let _ = config::persist(&self.config, &self.paths);
+        let saved = config::persist(&self.config, &self.paths).map_err(save_error);
         self.refresh_library();
+        saved
     }
 
     pub fn current_record(&self) -> Option<CurrentRecord> {
@@ -688,6 +699,45 @@ mod tests {
             config::load(&f.paths).rotation_mode,
             RotationMode::Sequential
         );
+    }
+
+    fn read_only_config_dir(f: &Fixture) -> impl Drop {
+        use std::os::unix::fs::PermissionsExt;
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let dir = f.paths.config_dir.clone();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Restore(dir)
+    }
+
+    #[test]
+    fn update_settings_reports_a_failed_save_and_keeps_the_change() {
+        let f = fixture();
+        let mut c = core_of(&f);
+        let _ro = read_only_config_dir(&f);
+        let o = c.update_settings(SettingsPatch {
+            interval_minutes: Some(45),
+            ..Default::default()
+        });
+        let e = o.save_error.expect("the save must fail");
+        assert!(e.starts_with("Unable to save settings: "), "{e}");
+        assert_eq!(c.config.interval_minutes, 45);
+        assert!(o.reset_delay);
+    }
+
+    #[test]
+    fn set_wallpaper_dir_reports_a_failed_save_and_keeps_the_change() {
+        let f = fixture();
+        let mut c = core_of(&f);
+        let _ro = read_only_config_dir(&f);
+        let dir = f.tmp.path().join("elsewhere");
+        let e = c.set_wallpaper_dir(&dir).unwrap_err();
+        assert!(e.starts_with("Unable to save settings: "), "{e}");
+        assert_eq!(c.config.wallpaper_dir, dir);
     }
 
     #[test]

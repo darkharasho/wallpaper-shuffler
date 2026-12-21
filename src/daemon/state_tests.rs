@@ -440,6 +440,44 @@ fn settings_command_resets_timer_and_reconciles_autostart() {
 }
 
 #[test]
+fn failed_settings_save_is_reported_in_the_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, mut st) = state();
+    attach(&mut st, 5, T0);
+    let dir = st.core.paths.config_dir.clone();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let fx = cmd(
+        &mut st,
+        5,
+        1,
+        Command::UpdateSettings {
+            patch: SettingsPatchView {
+                interval_minutes: Some(45),
+                ..Default::default()
+            },
+        },
+        T0 + 5,
+    );
+    let fx2 = cmd(
+        &mut st,
+        5,
+        2,
+        Command::SetWallpaperDir {
+            path: "/nowhere".into(),
+        },
+        T0 + 6,
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (fx, id) in [(fx, 1), (fx2, 2)] {
+        let r = replies(&fx);
+        assert_eq!(r.len(), 1);
+        let e = r[0].2.clone().expect("error reply");
+        assert!(e.starts_with("Unable to save settings: "), "{e}");
+        assert_eq!(r[0].1, id);
+    }
+}
+
+#[test]
 fn set_wallpaper_dir_and_refresh_bump_library() {
     let (tmp, mut st) = state();
     attach(&mut st, 5, T0);

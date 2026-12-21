@@ -514,13 +514,19 @@ impl DaemonState {
                     fx.push(Effect::ReconcileAutostart(self.core.config.autostart));
                 }
                 fx.push(self.tray_effect());
-                return Self::reply(conn, id, None, fx);
+                if let Some(e) = &outcome.save_error {
+                    eprintln!("wallpaper-shuffler: {e}");
+                }
+                return Self::reply(conn, id, outcome.save_error, fx);
             }
             Command::SetWallpaperDir { path } => {
-                self.core.set_wallpaper_dir(Path::new(&path));
+                let saved = self.core.set_wallpaper_dir(Path::new(&path));
                 self.bump_library(fx);
                 self.core.arm_timer(now, false);
-                return Self::reply(conn, id, None, fx);
+                if let Err(e) = &saved {
+                    eprintln!("wallpaper-shuffler: {e}");
+                }
+                return Self::reply(conn, id, saved.err(), fx);
             }
             Command::CheckUpdates => {
                 if self.opts.fake_updates {
