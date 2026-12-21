@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 use crate::core::{ApplyJob, run_apply};
 use crate::daemon::state::DaemonEvent;
 use crate::imaging::generate_thumbnail;
-use crate::plasma::Desktop;
+use crate::plasma::{DependencyStatus, Desktop, NOT_READY_MESSAGE};
 
 pub type Sink = Arc<dyn Fn(DaemonEvent) + Send + Sync>;
 
@@ -33,7 +33,14 @@ pub fn spawn_desktop_worker(desktop: Arc<dyn Desktop>, sink: Sink) -> Sender<Des
         .spawn(move || {
             for job in rx {
                 let ev = match job {
-                    DesktopJob::CheckDeps => DaemonEvent::Deps(desktop.status()),
+                    DesktopJob::CheckDeps => DaemonEvent::Deps(
+                        catch_unwind(AssertUnwindSafe(|| desktop.status())).unwrap_or_else(|_| {
+                            DependencyStatus {
+                                ready: false,
+                                message: NOT_READY_MESSAGE.to_string(),
+                            }
+                        }),
+                    ),
                     DesktopJob::Apply(job) => {
                         let r = catch_unwind(AssertUnwindSafe(|| {
                             run_apply(job, desktop.as_ref(), now_ms())
@@ -68,14 +75,35 @@ impl ThumbWorker {
         std::thread::Builder::new()
             .name("thumbs".into())
             .spawn(move || {
-                for job in rx {
-                    if job.r#gen != watch.load(Ordering::SeqCst) || job.dest.exists() {
+                let mut dirty = false;
+                loop {
+                    let job = match rx.try_recv() {
+                        Ok(j) => j,
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            // Queue drained: a full-size decode must not stay resident.
+                            if std::mem::take(&mut dirty) {
+                                // SAFETY: plain libc call with no pointer arguments.
+                                unsafe { libc::malloc_trim(0) };
+                            }
+                            match rx.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            }
+                        }
+                    };
+                    if job.r#gen != watch.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let ok = catch_unwind(AssertUnwindSafe(|| {
-                        generate_thumbnail(&job.source, &job.dest).is_ok()
-                    }))
-                    .unwrap_or(false);
+                    // An existing file is complete (written via rename); report it without
+                    // regenerating, so an interrupted generation still reaches the library.
+                    let ok = job.dest.exists() || {
+                        dirty = true;
+                        catch_unwind(AssertUnwindSafe(|| {
+                            generate_thumbnail(&job.source, &job.dest).is_ok()
+                        }))
+                        .unwrap_or(false)
+                    };
                     if ok && job.r#gen == watch.load(Ordering::SeqCst) {
                         sink(DaemonEvent::ThumbDone {
                             r#gen: job.r#gen,
@@ -159,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn thumb_worker_generates_skips_existing_and_ignores_stale_or_failed() {
+    fn thumb_worker_generates_reports_existing_and_ignores_stale_or_failed() {
         let (_tmp, paths) = temp_home_with_library(3);
         let src = |n: &str| paths.default_wallpaper_dir.join(n);
         let dst = |n: &str| paths.thumbnail_dir.join(format!("{n}.jpg"));
@@ -175,15 +203,14 @@ mod tests {
                 (src("a.png"), dst("a")),
             ],
         );
-        let ev = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            ev,
-            DaemonEvent::ThumbDone {
-                r#gen: 7,
-                source: src("a.png"),
-                thumb: dst("a")
-            }
-        );
+        let done = |n: &str| DaemonEvent::ThumbDone {
+            r#gen: 7,
+            source: src(&format!("{n}.png")),
+            thumb: dst(n),
+        };
+        // an existing file is reported, not regenerated; the corrupt image is skipped
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), done("b"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), done("a"));
         assert!(dst("a").exists());
         assert_eq!(std::fs::read(dst("b")).unwrap(), b"already");
         assert!(!dst("bad").exists());
@@ -205,5 +232,58 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(rx.try_recv().is_err());
         assert!(!dst("c").exists());
+    }
+
+    #[test]
+    fn requeued_job_reports_a_file_written_by_an_interrupted_generation() {
+        let (_tmp, paths) = temp_home_with_library(1);
+        let src = paths.default_wallpaper_dir.join("a.png");
+        let dst = paths.thumbnail_dir.join("a.jpg");
+        let (tx, rx) = channel();
+        let w = ThumbWorker::spawn(sink_to(tx));
+        // generation 1 is superseded while its job runs: the file lands, no event is sent
+        w.queue(1, vec![(src.clone(), dst.clone())]);
+        w.queue(2, vec![]);
+        let t = Duration::from_secs(10);
+        let first = rx.recv_timeout(Duration::from_millis(500));
+        if first.is_ok() {
+            return; // the job finished before the supersede; nothing interrupted to test
+        }
+        for _ in 0..100 {
+            if dst.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        w.queue(3, vec![(src.clone(), dst.clone())]);
+        assert_eq!(
+            rx.recv_timeout(t).unwrap(),
+            DaemonEvent::ThumbDone {
+                r#gen: 3,
+                source: src,
+                thumb: dst
+            }
+        );
+    }
+
+    #[test]
+    fn desktop_worker_survives_a_panicking_status() {
+        struct Boom;
+        impl Desktop for Boom {
+            fn status(&self) -> DependencyStatus {
+                panic!("boom")
+            }
+            fn apply(&self, _: &str, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = channel();
+        let w = spawn_desktop_worker(Arc::new(Boom), sink_to(tx));
+        w.send(DesktopJob::CheckDeps).unwrap();
+        w.send(DesktopJob::CheckDeps).unwrap();
+        let t = Duration::from_secs(10);
+        for _ in 0..2 {
+            assert!(matches!(rx.recv_timeout(t).unwrap(), DaemonEvent::Deps(d) if !d.ready));
+        }
     }
 }

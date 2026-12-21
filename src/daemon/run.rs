@@ -56,9 +56,58 @@ fn reconcile_autostart(_enabled: bool) {}
 fn start_update_check() {}
 fn install_update(_path: PathBuf) {}
 
+/// Writer halves of the live connections. A connection stays in the map until it is closed
+/// (`Close`, a failed write, or `ConnClosed`), so no stream outlives its connection.
+#[derive(Default)]
+struct ConnMap(HashMap<ConnId, UnixStream>);
+
+impl ConnMap {
+    fn insert(&mut self, conn: ConnId, stream: UnixStream) {
+        self.0.insert(conn, stream);
+    }
+
+    fn remove(&mut self, conn: ConnId) {
+        if let Some(s) = self.0.remove(&conn) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Bookkeeping for an incoming event: a closed connection leaves the map.
+    fn on_event(&mut self, ev: &DaemonEvent) {
+        if let DaemonEvent::ConnClosed { conn } = ev {
+            self.remove(*conn);
+        }
+    }
+
+    /// Writes `msg`; false when the connection is unknown or the write failed (then dropped).
+    fn send(&mut self, conn: ConnId, msg: &DaemonMsg) -> bool {
+        let Some(s) = self.0.get_mut(&conn) else {
+            return true;
+        };
+        let ok = write_msg(s, msg).is_ok();
+        if !ok {
+            self.remove(conn);
+        }
+        ok
+    }
+}
+
+/// The failure to log after an apply that the desktop accepted: Core records a state-file
+/// write error in `last_error` while the apply itself reports success.
+fn silent_apply_error(
+    ev: &DaemonEvent,
+    before: &Option<String>,
+    after: &Option<String>,
+) -> Option<String> {
+    match ev {
+        DaemonEvent::ApplyFinished(Ok(_)) if after != before => after.clone(),
+        _ => None,
+    }
+}
+
 struct Shell {
     tx: Sender<Inbox>,
-    conns: HashMap<ConnId, UnixStream>,
+    conns: ConnMap,
     desktop: Sender<DesktopJob>,
     thumbs: ThumbWorker,
     socket_path: Option<PathBuf>,
@@ -66,12 +115,6 @@ struct Shell {
 }
 
 impl Shell {
-    fn drop_conn(&mut self, conn: ConnId) {
-        if let Some(s) = self.conns.remove(&conn) {
-            let _ = s.shutdown(std::net::Shutdown::Both);
-        }
-    }
-
     fn apply(&mut self, effects: Vec<Effect>) {
         for e in effects {
             if self.debug {
@@ -79,16 +122,11 @@ impl Shell {
             }
             match e {
                 Effect::Send { conn, msg } => {
-                    let failed = match self.conns.get_mut(&conn) {
-                        Some(s) => write_msg(s, &msg).is_err(),
-                        None => false,
-                    };
-                    if failed {
-                        self.drop_conn(conn);
+                    if !self.conns.send(conn, &msg) {
                         let _ = self.tx.send(Inbox::Event(DaemonEvent::ConnClosed { conn }));
                     }
                 }
-                Effect::Close { conn } => self.drop_conn(conn),
+                Effect::Close { conn } => self.conns.remove(conn),
                 Effect::SpawnWindow => spawn_window(self.tx.clone()),
                 Effect::RunApply(job) => {
                     let _ = self.desktop.send(DesktopJob::Apply(job));
@@ -150,7 +188,15 @@ fn spawn_window(tx: Sender<Inbox>) {
 fn accept_loop(listener: UnixListener, tx: Sender<Inbox>) {
     let mut next: ConnId = 1;
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                // e.g. EMFILE: back off instead of spinning
+                log(format_args!("accept failed: {e}"));
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         let conn = next;
         next += 1;
         let Ok(reader) = stream.try_clone() else {
@@ -198,7 +244,7 @@ pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
     let debug = std::env::var_os("WALLPAPER_SHUFFLER_DEBUG_LOG").is_some_and(|v| v == "1");
     let mut shell = Shell {
         tx: tx.clone(),
-        conns: HashMap::new(),
+        conns: ConnMap::default(),
         desktop,
         thumbs,
         socket_path,
@@ -228,10 +274,18 @@ pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
             if let DaemonEvent::ApplyFinished(Err(msg)) = &e {
                 log(format_args!("wallpaper update failed: {msg}"));
             }
+            shell.conns.on_event(&e);
+            let before = state.core.last_error.clone();
+            let watch = matches!(e, DaemonEvent::ApplyFinished(Ok(_))).then(|| e.clone());
             if debug && !matches!(e, DaemonEvent::Tick) {
                 log(format_args!("event {e:?}"));
             }
             let effects = state.handle(e, now, &mut rng);
+            if let Some(ev) = watch
+                && let Some(msg) = silent_apply_error(&ev, &before, &state.core.last_error)
+            {
+                log(format_args!("wallpaper applied but state not saved: {msg}"));
+            }
             shell.apply(effects);
         }
         // Timeouts, and events that arrive after a deadline passed, both run the timers.
@@ -239,5 +293,64 @@ pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
             let effects = state.handle(DaemonEvent::Tick, now, &mut rng);
             shell.apply(effects);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ApplyDone;
+    use crate::core::ApplyKind;
+    use crate::imaging::SplitOutput;
+    use std::io::Read;
+
+    #[test]
+    fn conn_closed_removes_the_entry() {
+        let mut m = ConnMap::default();
+        let (a, mut peer) = UnixStream::pair().unwrap();
+        m.insert(1, a);
+        m.on_event(&DaemonEvent::Tick);
+        assert_eq!(m.0.len(), 1);
+        m.on_event(&DaemonEvent::ConnClosed { conn: 2 });
+        assert_eq!(m.0.len(), 1);
+        m.on_event(&DaemonEvent::ConnClosed { conn: 1 });
+        assert!(m.0.is_empty());
+        // the shutdown reached the peer: EOF
+        let mut buf = Vec::new();
+        assert_eq!(peer.read_to_end(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_write_drops_the_connection() {
+        let mut m = ConnMap::default();
+        let (a, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        m.insert(1, a);
+        assert!(!m.send(1, &DaemonMsg::Activate));
+        assert!(m.0.is_empty());
+        assert!(m.send(9, &DaemonMsg::Activate)); // unknown conn is not an error
+    }
+
+    #[test]
+    fn silent_state_write_errors_are_reported() {
+        let done = DaemonEvent::ApplyFinished(Ok(ApplyDone {
+            source: "/a".into(),
+            split: SplitOutput {
+                left: "/l".into(),
+                right: "/r".into(),
+            },
+            kind: ApplyKind::Restore,
+            applied_at: 1.0,
+        }));
+        let none = None;
+        let err = Some("disk full".to_string());
+        assert_eq!(
+            silent_apply_error(&done, &none, &err),
+            Some("disk full".into())
+        );
+        assert_eq!(silent_apply_error(&done, &err, &err), None); // an older error is not new
+        assert_eq!(silent_apply_error(&done, &none, &none), None);
+        let failed = DaemonEvent::ApplyFinished(Err("x".into()));
+        assert_eq!(silent_apply_error(&failed, &none, &err), None); // logged separately
     }
 }

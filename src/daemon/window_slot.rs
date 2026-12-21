@@ -38,7 +38,9 @@ impl WindowSlot {
     }
 
     pub fn on_spawned(&mut self, pid: u32, now: i64) {
-        *self = WindowSlot::Spawning { pid, since_ms: now };
+        if !matches!(self, WindowSlot::Attached { .. }) {
+            *self = WindowSlot::Spawning { pid, since_ms: now };
+        }
     }
 
     pub fn on_attach(&mut self, conn: ConnId, pid: u32, version_ok: bool) -> AttachAction {
@@ -127,6 +129,14 @@ mod tests {
         assert!(matches!(s, WindowSlot::Spawning { .. }));
         s.on_process_exit(9);
         assert_eq!(s, WindowSlot::Empty);
+    }
+
+    #[test]
+    fn late_spawned_report_never_overwrites_an_attached_window() {
+        let mut s = WindowSlot::Empty;
+        s.on_attach(2, 5, true);
+        s.on_spawned(9, 100);
+        assert_eq!(s, WindowSlot::Attached { conn: 2, pid: 5 });
     }
 
     #[test]
