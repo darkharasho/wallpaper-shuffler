@@ -15,7 +15,7 @@ use crate::daemon::state::{
     DaemonEvent, DaemonState, Effect, StartOptions, TrayState, UpdaterEvent,
 };
 use crate::daemon::updater;
-use crate::daemon::tray::{self, Tray};
+use crate::daemon::tray;
 use crate::daemon::window_slot::ConnId;
 use crate::daemon::workers::{DesktopJob, Sink, ThumbWorker, now_ms, spawn_desktop_worker};
 use crate::ipc::framing::{LineReader, write_msg};
@@ -128,14 +128,14 @@ struct Shell {
     thumbs: ThumbWorker,
     socket_path: Option<PathBuf>,
     debug: bool,
-    tray: Option<ksni::blocking::Handle<Tray>>,
+    tray: Option<Sender<TrayState>>,
     paths: Paths,
 }
 
 impl Shell {
     fn refresh_tray(&self, t: TrayState) {
         if let Some(h) = &self.tray {
-            tray::refresh_tray(h, t);
+            let _ = h.send(t);
         }
     }
 
@@ -269,7 +269,7 @@ fn accept_loop(listener: UnixListener, tx: Sender<Inbox>) {
 
 /// Starts the tray, forwarding its menu events into the inbox. `None` without a status
 /// notifier host or session bus.
-fn start_tray(tx: &Sender<Inbox>, initial: TrayState) -> Option<ksni::blocking::Handle<Tray>> {
+fn start_tray(tx: &Sender<Inbox>, initial: TrayState) -> Option<Sender<TrayState>> {
     let (ttx, trx) = mpsc::channel::<DaemonEvent>();
     let handle = tray::spawn_tray(ttx, initial)?;
     let tx = tx.clone();
@@ -280,7 +280,18 @@ fn start_tray(tx: &Sender<Inbox>, initial: TrayState) -> Option<ksni::blocking::
             }
         }
     });
-    Some(handle)
+    // The handle lives on its own thread: `Handle::update` can block on ksni's state lock
+    // while the watcher changes owner, and that must never stall the daemon loop.
+    let (stx, srx) = mpsc::channel::<TrayState>();
+    std::thread::spawn(move || {
+        while let Ok(mut s) = srx.recv() {
+            while let Ok(n) = srx.try_recv() {
+                s = n;
+            }
+            tray::refresh_tray(&handle, s);
+        }
+    });
+    Some(stx)
 }
 
 pub fn run(listener: UnixListener, core: Core, mut opts: StartOptions) -> ! {
