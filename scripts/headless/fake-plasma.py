@@ -59,12 +59,39 @@ class Watcher(dbus.service.Object):
         }
 
 
+class Notifications(dbus.service.Object):
+    """Records every Notify call (app, summary, body, icon) in $WS_OUT/notifications.log."""
+
+    next_id = 1
+
+    @dbus.service.method("org.freedesktop.Notifications", in_signature="susssasa{sv}i", out_signature="u")
+    def Notify(self, app, replaces, icon, summary, body, actions, hints, timeout):
+        with open(os.path.join(OUT, "notifications.log"), "a") as f:
+            f.write("|".join([str(app), str(summary), str(body), str(icon)]) + "\n")
+        Notifications.next_id += 1
+        return dbus.UInt32(Notifications.next_id - 1)
+
+    @dbus.service.method("org.freedesktop.Notifications", out_signature="as")
+    def GetCapabilities(self):
+        return ["body"]
+
+    @dbus.service.method("org.freedesktop.Notifications", in_signature="u")
+    def CloseNotification(self, nid):
+        pass
+
+    @dbus.service.method("org.freedesktop.Notifications", out_signature="ssss")
+    def GetServerInformation(self):
+        return ("fake-notifications", "ws", "1", "1.2")
+
+
 names = [
+    dbus.service.BusName("org.freedesktop.Notifications", bus),
     dbus.service.BusName("org.kde.plasmashell", bus),
     dbus.service.BusName("org.kde.StatusNotifierWatcher", bus),
 ]
 PlasmaShell(bus, "/PlasmaShell")
 Watcher(bus, "/StatusNotifierWatcher")
+Notifications(bus, "/org/freedesktop/Notifications")
 open(os.path.join(OUT, "fake-plasma.ready"), "w").close()
 print("fake-plasma ready", flush=True)
 GLib.MainLoop().run()

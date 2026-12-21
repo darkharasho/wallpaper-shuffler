@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::library::thumbnail_path;
 use crate::core::{ApplyDone, ApplyJob, ApplyKind, Core};
+use crate::daemon::notify::tray_hint_once;
 use crate::daemon::updater::{FAKE_STEPS_MS, apply_updater_event, fake_view};
 pub use crate::daemon::window_slot::ConnId;
 use crate::daemon::window_slot::{AttachAction, SPAWN_TIMEOUT_MS, ShowAction, WindowSlot};
@@ -55,6 +56,8 @@ pub enum DaemonEvent {
         thumb: PathBuf,
     },
     Updater(UpdaterEvent),
+    /// Writing or removing the autostart entry failed.
+    AutostartFailed(String),
     WindowSpawned {
         pid: u32,
     },
@@ -272,14 +275,7 @@ impl DaemonState {
         match ev {
             DaemonEvent::Client { conn, msg } => self.on_client(conn, msg, now, rng, &mut fx),
             DaemonEvent::ConnClosed { conn } => self.on_conn_closed(conn, &mut fx),
-            DaemonEvent::Tray(cmd) => match cmd {
-                TrayCommand::Show => self.show(None, now, &mut fx),
-                TrayCommand::Quit => fx.push(Effect::Exit),
-                // Menu wiring arrives in Task 16.
-                TrayCommand::ShuffleNow
-                | TrayCommand::ToggleRotation
-                | TrayCommand::SetAutostart(_) => {}
-            },
+            DaemonEvent::Tray(cmd) => self.on_tray(cmd, now, rng, &mut fx),
             DaemonEvent::Deps(status) => self.on_deps(status, now, rng, &mut fx),
             DaemonEvent::ApplyFinished(r) => self.on_apply_finished(r, now, &mut fx),
             DaemonEvent::ThumbDone {
@@ -293,6 +289,7 @@ impl DaemonState {
                 }
                 apply_updater_event(&mut self.updater, &u);
             }
+            DaemonEvent::AutostartFailed(e) => self.core.last_error = Some(e),
             DaemonEvent::WindowSpawned { pid } => self.slot.on_spawned(pid, now),
             DaemonEvent::WindowSpawnFailed(e) => {
                 self.core.last_error = Some(e);
@@ -303,6 +300,55 @@ impl DaemonState {
         }
         self.push_snapshot(&mut fx);
         fx
+    }
+
+    /// Menu actions (main.js:869-891, 940-950).
+    fn on_tray(
+        &mut self,
+        cmd: TrayCommand,
+        now: i64,
+        rng: &mut dyn FnMut(usize) -> usize,
+        fx: &mut Vec<Effect>,
+    ) {
+        match cmd {
+            TrayCommand::Show => self.show(None, now, fx),
+            TrayCommand::Quit => fx.push(Effect::Exit),
+            TrayCommand::ShuffleNow => {
+                if self.core.is_applying {
+                    return;
+                }
+                match self.core.shuffle_job(now, rng) {
+                    Ok(job) => {
+                        self.in_flight = Some(ApplyOrigin::Tray);
+                        self.in_flight_catch_up = false;
+                        fx.push(Effect::RunApply(job));
+                    }
+                    Err(e) => {
+                        self.core.last_error = Some(e);
+                        fx.push(self.tray_effect());
+                    }
+                }
+            }
+            TrayCommand::ToggleRotation => {
+                let on = !self.core.config.auto_rotate;
+                self.core.config.auto_rotate = on;
+                self.persist_config();
+                self.core.arm_timer(now, on);
+                fx.push(self.tray_effect());
+            }
+            TrayCommand::SetAutostart(on) => {
+                self.core.config.autostart = on;
+                self.persist_config();
+                fx.push(Effect::ReconcileAutostart(on));
+                fx.push(self.tray_effect());
+            }
+        }
+    }
+
+    fn persist_config(&mut self) {
+        if let Err(e) = crate::core::config::persist(&self.core.config, &self.core.paths) {
+            self.core.last_error = Some(format!("Unable to save settings: {e}"));
+        }
     }
 
     fn tray_effect(&self) -> Effect {
@@ -525,11 +571,11 @@ impl DaemonState {
         self.last_pushed = None;
         fx.push(Effect::CancelThumbs);
         fx.push(Effect::MallocTrim);
-        if std::mem::take(&mut self.detached) {
-            fx.push(Effect::ShowTrayHint);
-        }
+        let detached = std::mem::take(&mut self.detached);
         if !self.opts.has_tray {
             fx.push(Effect::Exit);
+        } else if detached && tray_hint_once(&mut self.core.config, &self.core.paths) {
+            fx.push(Effect::ShowTrayHint);
         }
     }
 

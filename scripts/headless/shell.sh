@@ -47,16 +47,18 @@ if [ -n "${DISPLAY:-}" ]; then
   xdotool mousemove $((1380 - 12 - 16)) 24 click 1
   sleep 1.5
   if [ -n "$(mine)" ]; then echo "FAIL: window process still running after close"; else echo "PASS: window process exited"; fi
-  # Until the tray exists (Task 16) the daemon deliberately exits with its window; with a tray it
+  # With the tray (Task 16) the daemon stays after the window closes; without one it exits; with a tray it
   # must stay up and a second launch must open a new window.
-  if kill -0 "$DAEMON" 2>/dev/null; then echo "daemon still running after close (tray present)"; else echo "daemon exited with the window (expected until Task 16 adds the tray)"; fi
+  if kill -0 "$DAEMON" 2>/dev/null; then echo "daemon still running after close (tray present)"; else echo "daemon exited with the window (no tray)"; fi
   /usr/bin/python3 -I "$WS_SHOT" "$WS_OUT/closed.png"
   HOME=$T WALLPAPER_SHUFFLER_FAKE_UPDATES=1 "$BIN" >"$WS_OUT/second.log" 2>&1 &
   SECOND=$!
   sleep 3
   if [ -n "$(mine)" ]; then echo "PASS: a fresh launch opens a window"; else echo "FAIL: no window after a fresh launch"; fi
   /usr/bin/python3 -I "$WS_SHOT" "$WS_OUT/reopened.png"
-  DAEMON=$SECOND
+  # With a tray the first daemon is still the primary (the second launch only forwards Show to it
+  # and exits); without one the second launch is the new primary.
+  kill -0 "$DAEMON" 2>/dev/null || DAEMON=$SECOND
 fi
 # kill -9 the daemon: the window process must exit within 1 s.
 if [ -n "$(mine)" ]; then

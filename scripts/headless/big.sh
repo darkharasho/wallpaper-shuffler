@@ -3,8 +3,7 @@
 # bottom, and the close / re-show memory of the filter text and scroll position.
 #   FIXTURES=/tmp/ws-fixtures-1000 cargo test --release --lib make_fixtures -- --ignored
 #   FIXTURES=/tmp/ws-fixtures-1000 scripts/headless/run.sh big --x11 --plasma scripts/headless/big.sh
-# Writes big-top/mid/bottom/reshow.png and mem.txt into $WS_OUT. Uses WALLPAPER_SHUFFLER_KEEP_ALIVE
-# so the daemon survives the window closing (no tray yet).
+# Writes big-top/mid/bottom/reshow.png and mem.txt into $WS_OUT. (The tray keeps the daemon alive after the window closes.)
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BIN="$ROOT/target/release/wallpaper-shuffler"
@@ -15,7 +14,7 @@ echo "{\"wallpaperDir\":\"$FIX\",\"autoRotate\":false,\"intervalMinutes\":30}" >
 SHOT() { /usr/bin/python3 -I "$WS_SHOT" "$WS_OUT/$1.png"; }
 DX=${WS_DX:-2}
 unset WAYLAND_DISPLAY
-RUST_LOG=${RUST_LOG:-info,wgpu_hal=info,wgpu_core=info} HOME=$T WALLPAPER_SHUFFLER_KEEP_ALIVE=1 "$BIN" >"$WS_OUT/app.log" 2>&1 &
+RUST_LOG=${RUST_LOG:-info,wgpu_hal=info,wgpu_core=info} HOME=$T "$BIN" >"$WS_OUT/app.log" 2>&1 &
 DPID=$!
 mine() { for p in $(pgrep -f "wallpaper-shuffler --window"); do tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | grep -qx "HOME=$T" && echo "$p"; done; }
 TH="$T/.cache/wallpaper-shuffler/thumbnails"

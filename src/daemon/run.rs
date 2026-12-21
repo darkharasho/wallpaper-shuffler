@@ -8,7 +8,11 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use crate::core::Core;
+use crate::core::paths::Paths;
+use crate::daemon::desktop_entry::{self, reconcile_autostart, stable_icon};
+use crate::daemon::notify;
 use crate::daemon::state::{DaemonEvent, DaemonState, Effect, StartOptions, TrayState};
+use crate::daemon::tray::{self, Tray};
 use crate::daemon::window_slot::ConnId;
 use crate::daemon::workers::{DesktopJob, Sink, ThumbWorker, now_ms, spawn_desktop_worker};
 use crate::ipc::framing::{LineReader, write_msg};
@@ -48,10 +52,6 @@ fn effect_label(e: &Effect) -> String {
     }
 }
 
-/// Tray hooks stay no-ops until Task 16 wires the menu, the hint and the autostart entry.
-fn refresh_tray(_state: TrayState) {}
-fn show_tray_hint() {}
-fn reconcile_autostart(_enabled: bool) {}
 /// Task 17 starts the update check / install here.
 fn start_update_check() {}
 fn install_update(_path: PathBuf) {}
@@ -112,9 +112,17 @@ struct Shell {
     thumbs: ThumbWorker,
     socket_path: Option<PathBuf>,
     debug: bool,
+    tray: Option<ksni::blocking::Handle<Tray>>,
+    paths: Paths,
 }
 
 impl Shell {
+    fn refresh_tray(&self, t: TrayState) {
+        if let Some(h) = &self.tray {
+            tray::refresh_tray(h, t);
+        }
+    }
+
     fn apply(&mut self, effects: Vec<Effect>) {
         for e in effects {
             if self.debug {
@@ -138,9 +146,13 @@ impl Shell {
                 Effect::CancelThumbs => self.thumbs.cancel(),
                 Effect::StartUpdateCheck => start_update_check(),
                 Effect::InstallUpdate(p) => install_update(p),
-                Effect::RefreshTray(t) => refresh_tray(t),
-                Effect::ReconcileAutostart(on) => reconcile_autostart(on),
-                Effect::ShowTrayHint => show_tray_hint(),
+                Effect::RefreshTray(t) => self.refresh_tray(t),
+                Effect::ReconcileAutostart(on) => {
+                    if let Err(e) = reconcile_autostart(&self.paths, on) {
+                        let _ = self.tx.send(Inbox::Event(DaemonEvent::AutostartFailed(e)));
+                    }
+                }
+                Effect::ShowTrayHint => notify::show_hint(stable_icon(&self.paths)),
                 Effect::MallocTrim => {
                     // SAFETY: plain libc call with no pointer arguments.
                     unsafe { libc::malloc_trim(0) };
@@ -223,7 +235,23 @@ fn accept_loop(listener: UnixListener, tx: Sender<Inbox>) {
     }
 }
 
-pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
+/// Starts the tray, forwarding its menu events into the inbox. `None` without a status
+/// notifier host or session bus.
+fn start_tray(tx: &Sender<Inbox>, initial: TrayState) -> Option<ksni::blocking::Handle<Tray>> {
+    let (ttx, trx) = mpsc::channel::<DaemonEvent>();
+    let handle = tray::spawn_tray(ttx, initial)?;
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(e) = trx.recv() {
+            if tx.send(Inbox::Event(e)).is_err() {
+                return;
+            }
+        }
+    });
+    Some(handle)
+}
+
+pub fn run(listener: UnixListener, core: Core, mut opts: StartOptions) -> ! {
     let socket_path = listener
         .local_addr()
         .ok()
@@ -242,6 +270,15 @@ pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
         std::thread::spawn(move || accept_loop(listener, tx));
     }
     let debug = std::env::var_os("WALLPAPER_SHUFFLER_DEBUG_LOG").is_some_and(|v| v == "1");
+    let tray = start_tray(
+        &tx,
+        TrayState {
+            auto_rotate: core.config.auto_rotate,
+            autostart: core.config.autostart,
+        },
+    );
+    opts.has_tray = tray.is_some();
+    desktop_entry::ensure_installed(&core.paths);
     let mut shell = Shell {
         tx: tx.clone(),
         conns: ConnMap::default(),
@@ -249,6 +286,8 @@ pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> ! {
         thumbs,
         socket_path,
         debug,
+        tray,
+        paths: core.paths.clone(),
     };
     let (mut state, effects) = DaemonState::new(core, opts, now_ms());
     shell.apply(effects);

@@ -44,10 +44,8 @@ fn main() -> ExitCode {
             fake_updates,
             // Task 17 adds AppImage detection.
             updates_supported: fake_updates,
-            // Task 16 adds the tray. Until then the harness can keep the daemon alive after the
-            // window closes (re-show checks) with WALLPAPER_SHUFFLER_KEEP_ALIVE=1.
-            // TODO(Task 16): remove.
-            has_tray: std::env::var("WALLPAPER_SHUFFLER_KEEP_ALIVE").is_ok_and(|v| v == "1"),
+            // `run` sets this once the tray has (or has not) registered.
+            has_tray: false,
         },
     )
 }

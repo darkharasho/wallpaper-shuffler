@@ -812,3 +812,185 @@ fn tray_show_and_quit() {
         vec![Effect::Exit]
     );
 }
+
+fn tray_state(fx: &[Effect]) -> Option<TrayState> {
+    fx.iter().find_map(|e| match e {
+        Effect::RefreshTray(t) => Some(*t),
+        _ => None,
+    })
+}
+
+#[test]
+fn tray_toggle_rotation_flips_and_rearms() {
+    let (_t, mut st) = state();
+    assert!(st.core.next_run_at.is_some());
+    let fx = ev(
+        &mut st,
+        DaemonEvent::Tray(TrayCommand::ToggleRotation),
+        T0 + 10,
+    );
+    assert!(!st.core.config.auto_rotate);
+    assert_eq!(st.core.next_run_at, None);
+    assert_eq!(
+        tray_state(&fx),
+        Some(TrayState {
+            auto_rotate: false,
+            autostart: true
+        })
+    );
+    let on_disk = std::fs::read_to_string(&st.core.paths.config_path).unwrap();
+    assert!(on_disk.contains("\"autoRotate\": false"), "{on_disk}");
+    let fx = ev(
+        &mut st,
+        DaemonEvent::Tray(TrayCommand::ToggleRotation),
+        T0 + 20,
+    );
+    assert!(st.core.config.auto_rotate);
+    assert_eq!(
+        st.core.next_run_at,
+        Some(T0 + 20 + st.core.config.interval_minutes * 60_000)
+    );
+    assert_eq!(tray_state(&fx).map(|t| t.auto_rotate), Some(true));
+    let on_disk = std::fs::read_to_string(&st.core.paths.config_path).unwrap();
+    assert!(on_disk.contains("\"autoRotate\": true"), "{on_disk}");
+}
+
+#[test]
+fn tray_toggle_rotation_updates_an_open_window() {
+    let (_t, mut st) = state();
+    attach(&mut st, 4, T0);
+    let fx = ev(
+        &mut st,
+        DaemonEvent::Tray(TrayCommand::ToggleRotation),
+        T0 + 10,
+    );
+    let snaps = snapshots(&fx);
+    assert_eq!(snaps.len(), 1);
+    assert!(!snaps[0].config.auto_rotate);
+}
+
+#[test]
+fn tray_shuffle_runs_an_apply_and_rearms() {
+    let (_t, mut st) = state();
+    let fx = ev(&mut st, DaemonEvent::Tray(TrayCommand::ShuffleNow), T0 + 5);
+    assert!(fx.iter().any(|e| matches!(e, Effect::RunApply(_))));
+    assert!(st.core.is_applying);
+    let fake = FakeDesktop::new();
+    let r = run_job(&fx, &fake, 1);
+    let fx = ev(&mut st, DaemonEvent::ApplyFinished(r), T0 + 50);
+    assert!(!st.core.is_applying);
+    assert_eq!(st.core.last_error, None);
+    assert_eq!(
+        st.core.next_run_at,
+        Some(T0 + 50 + st.core.config.interval_minutes * 60_000)
+    );
+    assert!(tray_state(&fx).is_some());
+}
+
+#[test]
+fn tray_shuffle_ignored_while_applying() {
+    let (_t, mut st) = state();
+    let first = ev(&mut st, DaemonEvent::Tray(TrayCommand::ShuffleNow), T0 + 5);
+    assert!(first.iter().any(|e| matches!(e, Effect::RunApply(_))));
+    let second = ev(&mut st, DaemonEvent::Tray(TrayCommand::ShuffleNow), T0 + 6);
+    assert!(second.is_empty());
+    assert_eq!(st.core.last_error, None);
+}
+
+#[test]
+fn tray_shuffle_failure_lands_in_last_error() {
+    let (_t, mut st) = state();
+    st.core.deps = not_ready();
+    let fx = ev(&mut st, DaemonEvent::Tray(TrayCommand::ShuffleNow), T0 + 5);
+    assert!(!fx.iter().any(|e| matches!(e, Effect::RunApply(_))));
+    assert!(st.core.last_error.is_some());
+    assert!(tray_state(&fx).is_some());
+}
+
+#[test]
+fn tray_set_autostart_reconciles() {
+    let (_t, mut st) = state();
+    let fx = ev(
+        &mut st,
+        DaemonEvent::Tray(TrayCommand::SetAutostart(false)),
+        T0 + 5,
+    );
+    assert!(!st.core.config.autostart);
+    assert!(fx.contains(&Effect::ReconcileAutostart(false)));
+    assert_eq!(
+        tray_state(&fx),
+        Some(TrayState {
+            auto_rotate: true,
+            autostart: false
+        })
+    );
+    let on_disk = std::fs::read_to_string(&st.core.paths.config_path).unwrap();
+    assert!(on_disk.contains("\"autostart\": false"), "{on_disk}");
+}
+
+#[test]
+fn no_tray_close_exits_daemon() {
+    let (_t, mut st, _) = state_with(StartOptions {
+        has_tray: false,
+        ..opts()
+    });
+    attach(&mut st, 1, T0);
+    ev(
+        &mut st,
+        DaemonEvent::Client {
+            conn: 1,
+            msg: ClientMsg::Detach {
+                memory: WindowMemory::default(),
+            },
+        },
+        T0,
+    );
+    let fx = ev(&mut st, DaemonEvent::ConnClosed { conn: 1 }, T0);
+    assert!(fx.contains(&Effect::Exit));
+    assert!(!fx.contains(&Effect::ShowTrayHint));
+    assert!(!st.core.config.has_shown_tray_hint);
+}
+
+#[test]
+fn tray_hint_shows_once_per_install() {
+    let (_t, mut st) = state();
+    for round in 0..2 {
+        attach(&mut st, 1 + round, T0);
+        ev(
+            &mut st,
+            DaemonEvent::Client {
+                conn: 1 + round,
+                msg: ClientMsg::Detach {
+                    memory: WindowMemory::default(),
+                },
+            },
+            T0,
+        );
+        let fx = ev(&mut st, DaemonEvent::ConnClosed { conn: 1 + round }, T0);
+        assert_eq!(
+            fx.contains(&Effect::ShowTrayHint),
+            round == 0,
+            "round {round}"
+        );
+    }
+    assert!(st.core.config.has_shown_tray_hint);
+}
+
+#[test]
+fn tray_quit_exits() {
+    let (_t, mut st) = state();
+    attach(&mut st, 1, T0);
+    let fx = ev(&mut st, DaemonEvent::Tray(TrayCommand::Quit), T0);
+    assert!(fx.contains(&Effect::Exit));
+}
+
+#[test]
+fn autostart_failure_lands_in_last_error() {
+    let (_t, mut st) = state();
+    ev(
+        &mut st,
+        DaemonEvent::AutostartFailed("read-only".into()),
+        T0,
+    );
+    assert_eq!(st.core.last_error.as_deref(), Some("read-only"));
+}
