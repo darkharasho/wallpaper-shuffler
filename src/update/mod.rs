@@ -255,11 +255,13 @@ fn hex(bytes: &[u8]) -> String {
 fn replace_file(src: &Path, dest: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let tmp = dest.with_extension("update-new");
-    fs::copy(src, &tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    fs::rename(&tmp, dest).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    // A partial copy next to the user's AppImage must not be left behind.
+    fs::copy(src, &tmp)
+        .and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)))
+        .and_then(|()| fs::rename(&tmp, dest))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 /// Download, verify and install `release` over the AppImage this process runs from. Returns
@@ -475,5 +477,18 @@ mod tests {
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
         // the work dir is removed afterwards
         assert_eq!(std::fs::read_dir(&work_root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_replace_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("new");
+        std::fs::write(&src, b"new").unwrap();
+        // The destination is a directory, so the final rename fails after the copy succeeded.
+        let dest = dir.path().join("image.appimage");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep"), b"x").unwrap();
+        assert!(replace_file(&src, &dest).is_err());
+        assert!(!dest.with_extension("update-new").exists());
     }
 }

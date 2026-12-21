@@ -74,6 +74,10 @@ pub fn apply_updater_event(view: &mut UpdaterView, ev: &UpdaterEvent) {
             view.update_downloaded = true;
         }
         UpdaterEvent::Error(m) => {
+            // main.js:1040-1047: an error clears progress and both update flags.
+            view.progress_percent = None;
+            view.update_available = false;
+            view.update_downloaded = false;
             view.status = format!("Error: {m}");
             view.error = Some(m.clone());
         }
@@ -107,13 +111,20 @@ pub fn start_check(sink: Sink) {
     let spawned = std::thread::Builder::new()
         .name("updater".into())
         .spawn(move || {
+            // Reset even if the worker panics, so checks keep working this session.
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    RUNNING.store(false, Ordering::SeqCst);
+                }
+            }
+            let _reset = Reset;
             let emit = |e: UpdaterEvent| sink(DaemonEvent::Updater(e));
             emit(UpdaterEvent::Checking);
             match check_and_download(&emit) {
                 Ok(()) => {}
                 Err(e) => emit(UpdaterEvent::Error(e.to_string())),
             }
-            RUNNING.store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
         RUNNING.store(false, Ordering::SeqCst);
@@ -181,7 +192,9 @@ mod tests {
         assert_eq!(v.status, "Update ready to install.");
         assert!(v.update_downloaded);
         assert_eq!(v.progress_percent, None);
+        apply_updater_event(&mut v, &UpdaterEvent::Progress(3.0));
         apply_updater_event(&mut v, &UpdaterEvent::Error("x".into()));
+        assert!(!v.update_available && !v.update_downloaded && v.progress_percent.is_none());
         assert_eq!(v.status, "Error: x");
         assert_eq!(v.error.as_deref(), Some("x"));
         assert!(v.is_supported);

@@ -10,6 +10,7 @@ T=$(mktemp -d)
 export HOME=$T
 unset XDG_DATA_HOME XDG_CONFIG_HOME
 mkdir -p "$T/.config" "$T/.cache"
+trap 'rm -rf "$T"' EXIT
 if [ -n "${DISPLAY:-}" ]; then unset WAYLAND_DISPLAY; fi
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; }
@@ -47,7 +48,10 @@ n=$(mine | wc -l)
 [ "$n" = 1 ] && pass "still one --window process" || fail "windows after second launch: $n"
 grep -q "Activate" "$WS_OUT/daemon.log" && pass "daemon sent Activate to the window" || fail "no Activate in daemon log"
 # Close the window (X button), then launch again: a window appears.
-xdotool mousemove 1352 24 click 1; sleep 1.5
+# Close through the window manager (Alt+F4 on the focused window), not by screen position.
+W=$(xdotool search --pid "$(mine | head -1)" 2>/dev/null | tail -1)
+xdotool windowfocus "$W" 2>/dev/null; xdotool key --window "$W" alt+F4; sleep 1.5
+[ -z "$(mine)" ] && true || { xdotool mousemove 1352 24 click 1; sleep 1.5; echo "note: alt+F4 did not close, clicked the titlebar X"; }
 [ -z "$(mine)" ] && pass "window closed" || fail "window still open"
 kill -0 "$DAEMON" 2>/dev/null && pass "daemon still up (tray)" || fail "daemon gone"
 "$BIN" >"$WS_OUT/second2.log" 2>&1; rc=$?
@@ -58,4 +62,3 @@ n=$(mine | wc -l)
 /usr/bin/python3 -I "$WS_SHOT" "$WS_OUT/reopened.png"
 kill $(mine) 2>/dev/null
 kill "$DAEMON" 2>/dev/null
-rm -rf "$T"

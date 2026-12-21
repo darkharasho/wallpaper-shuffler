@@ -83,24 +83,25 @@ pub fn acquire(path: &Path) -> io::Result<Instance> {
         .write(true)
         .mode(0o600)
         .open(lock_path(path))?;
-    // SAFETY: valid open fd.
-    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        // We hold the lock, so any socket file is stale.
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        return Ok(Instance::Primary(bind_private(path)?, lock));
-    }
-    let err = io::Error::last_os_error();
-    if err.kind() != io::ErrorKind::WouldBlock {
-        return Err(err);
-    }
-    // A daemon is alive (it may still be binding). Never unlink.
+    // A live daemon may still be binding, or a dying one (restart-to-update) may not have
+    // released the lock yet: retry the lock every round, then try to forward. Never unlink.
     let mut last = None;
-    for _ in 0..20 {
+    for _ in 0..50 {
+        // SAFETY: valid open fd.
+        let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            // We hold the lock, so any socket file is stale.
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            return Ok(Instance::Primary(bind_private(path)?, lock));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
         match connect(path) {
             Ok(mut s) => {
                 write_msg(&mut s, &ClientMsg::Show)?;
@@ -167,6 +168,44 @@ mod tests {
         let all: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
         let n = all.iter().filter(|i| matches!(i, Instance::Primary(..))).count();
         assert_eq!(n, 1);
+    }
+
+    fn hold_lock(p: &Path) -> File {
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(lock_path(p))
+            .unwrap();
+        // SAFETY: valid open fd.
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        f
+    }
+
+    #[test]
+    fn dying_primary_with_no_socket_hands_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = socket_path(dir.path(), Path::new("/cfg"));
+        let held = hold_lock(&p);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(matches!(acquire(&p).unwrap(), Instance::Primary(..)));
+        t.join().unwrap();
+        assert!(lock_path(&p).exists());
+    }
+
+    #[test]
+    fn holder_with_a_live_socket_still_forwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = socket_path(dir.path(), Path::new("/cfg"));
+        let _held = hold_lock(&p);
+        let l = UnixListener::bind(&p).unwrap();
+        assert!(matches!(acquire(&p).unwrap(), Instance::Forwarded));
+        let (s, _) = l.accept().unwrap();
+        assert_eq!(LineReader::new(s).next::<ClientMsg>().unwrap(), Some(ClientMsg::Show));
     }
 
     #[test]
