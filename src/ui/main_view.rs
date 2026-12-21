@@ -290,9 +290,13 @@ impl Render for MainView {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
+                            // GPUI scrolls one wheel notch by 3 lines of the scroll container's
+                            // line height; Chromium's line is 40 px (a notch = 120 px).
+                            .line_height(px(40.))
                             .child(
                                 div()
                                     .w_full()
+                                    .line_height(relative(1.5))
                                     .flex()
                                     .flex_col()
                                     .pt(px(24.))
