@@ -4,9 +4,9 @@
 
 **Goal:** Replace the Electron v2.2.0 app with a Rust + GPUI v3.0.0 binary that looks and behaves the same, reads and writes the same files, idles in the tray at ≤ 30 MB PSS, and is reached by existing installs through their normal electron-updater auto-update.
 
-**Architecture:** One crate (`wallpaper-shuffler`, lib + bin). A UI-free `core` module ports `main.js` logic (config, active state, library, rotation, autostart) and is unit-tested; `imaging` replaces ImageMagick with the `image` crate; `plasma` replaces `qdbus` with `zbus`. A GPUI runtime (`app`) owns the core, the rotation timer, the `ksni` tray and the single-instance socket; the window (`ui`) is created on demand and really closed on close (process model A, confirmed by the Task 1 spike). Self-update is ported from sai-rs; the release also publishes an electron-updater `latest-linux.yml` so v2.2.0 installs update into 3.0.0.
+**Architecture:** One crate (`wallpaper-shuffler`, lib + bin). A UI-free `core` module ports `main.js` logic (config, active state, library, rotation, autostart) and is unit-tested; `imaging` replaces ImageMagick with the `image` crate; `plasma` replaces `qdbus` with `zbus`. **Process model B** (Task 1 measured model A at 75–113 MB idle after a window had been open): the default process is a **daemon** (`daemon`) that never initializes GPUI and owns the core, rotation timer, `ksni` tray, Plasma D-Bus, updater, notifications, autostart and the single-instance socket; the same binary run with `--window` is the **GPUI window process** (`window` + `ui`), spawned by the daemon on Show, talking to it over the instance socket with line-delimited JSON (`ipc`: daemon pushes `AppSnapshot`s, window sends commands). Closing the window exits the window process; the daemon stays. Self-update is ported from sai-rs; the release also publishes an electron-updater `latest-linux.yml` so v2.2.0 installs update into 3.0.0.
 
-**Tech Stack:** Rust 1.100 (edition 2024), `gpui 0.3` + `gpui_platform 0.3` (font-kit, wayland, x11), `ksni 0.3.7`, `zbus 5`, `ashpd 0.13`, `image 0.25`, `notify-rust 4`, `icu_collator 2`, `jiff 0.2`, `ureq 3` + rustls, `sha1`/`sha2 0.10`, AppImage via appimagetool.
+**Tech Stack:** Rust 1.100 (edition 2024), daemon on std threads + `std::sync::mpsc` (no async runtime, no GPUI), `gpui 0.3` + `gpui_platform 0.3` (font-kit, wayland, x11), `ksni 0.3.7`, `zbus 5`, `ashpd 0.13`, `image 0.25`, `notify-rust 4`, `icu_collator 2`, `jiff 0.2`, `ureq 3` + rustls, `sha1`/`sha2 0.10`, AppImage via appimagetool.
 
 **Spec:** `docs/superpowers/specs/2026-12-20-rust-gpui-rewrite-design.md` (read it first; this plan argues from it). Source of truth for every value below is the v2.2.0 code: `main.js`, `renderer.js`, `index.html`, `style.css`, `lib/autostart.js`.
 
@@ -24,15 +24,19 @@
 - The owner's real name must never appear in commits, docs, code, release titles/notes or workflow output; use `darkharasho`. Grep commit/PR/release text before publishing.
 - Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; PR bodies end with `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
 - Work on branch `rust-gpui-rewrite`. Leave the untracked `dist_out/` and `graphify-out/` alone.
-- Memory targets: idle in tray ≤ 30 MB PSS; window open with a full library ≤ 120 MB PSS (`/proc/<pid>/smaps_rollup`).
+- Memory targets: idle in tray ≤ 30 MB (daemon alone); window open with a full library ≤ 120 MB (daemon + window process summed). Every memory number in this plan, including Electron baselines (summed over all its processes), is **PSS + SwapPss** from `/proc/<pid>/smaps_rollup`: `awk '/^(Pss|SwapPss):/{s+=$2} END{print s}' /proc/$PID/smaps_rollup` (kB). (The owner's Electron is mostly swapped: PSS 22 MB + SwapPss 84 MB; PSS alone flatters it.)
+- Process model B: modules `core`, `imaging`, `plasma`, `ipc`, `daemon`, `update` must not use `gpui`/`gpui_platform` (CI grep guard from Task 10b); only `window` and `ui` do. The daemon process must never map `libvulkan` (checked in Task 10b and Task 20).
+- **All GUI runs are headless — never open a window on the owner's real display.** That covers the Rust window process, v2.2.0 Electron and any other app with a surface. Use the harness from Task 11 Step 1: `scripts/headless/run.sh <name> [--x11] [--plasma] <script.sh>` = `timeout -k 5 ${HEADLESS_TIMEOUT:-600} setsid dbus-run-session -- …` starting a private `kwin_wayland --virtual --no-lockscreen --socket=ws-<name> --width 1380 --height 920`, then running `<script.sh>` with `env -u DISPLAY WAYLAND_DISPLAY=ws-<name>`; `--x11` adds a **rootful** `Xwayland :<n> -fullscreen -geometry 1380x920` on that kwin and exports `DISPLAY=:<n>` (rootless Xwayland rejects XTEST input: its EI setup fails; the fedora44-build distrobox Xvfb route fails on older glibc). Screenshots: `scripts/headless/shot.py <out.png>` = `org.kde.KWin.ScreenShot2.CaptureWorkspace` on the private bus (verified on kwin 6.8.4 with no permission prompt; spectacle and grim do not work there). Input: `xdotool` against the rootful Xwayland only. Tray/dbusmenu/notification checks: `busctl --user` / `dbus-monitor --session` inside the private session. All harness output goes to files under `$WS_OUT`, never into a pipe (session children keep pipes open and hang the caller). Always pass an isolated `HOME=$T` to the app under test. WM-only behaviour (drag, double-click maximize, resize edges, minimize) cannot be injected headlessly; those go to the owner's manual list (Task 20 Step 4).
+- Exception: real wallpaper applies (Task 8 Step 5, the daemon smoke runs in Tasks 10b and 20) may use the owner's real session bus and Plasma, because they open no window and start no tray (run them before Task 16 adds the tray, or with `--hidden` from a build whose tray is skipped by `WALLPAPER_SHUFFLER_NO_TRAY=1`, Task 16).
+- Local link workaround (this host only, never committed): if linking fails with `cannot find -lxkbcommon-x11`, `mkdir -p ~/.cache/ws-link && ln -sf /usr/lib64/libxkbcommon-x11.so.0 ~/.cache/ws-link/libxkbcommon-x11.so` and prefix cargo with `LIBRARY_PATH=$HOME/.cache/ws-link`. CI installs `libxkbcommon-x11-dev` instead.
 
 ## Review Focus
 
 1. **Corrupt, odd or huge images** (truncated JPEG, a `.png` that is text, 1×1 image, 8K panorama, animated GIF) — apply fails with a status message, thumbnails fail silently and the card keeps its placeholder, nothing panics. Tests: Task 7 `split_rejects_corrupt_file`, `split_rejects_one_pixel_wide`, `thumbnail_failure_writes_nothing`.
 2. **Folder or current wallpaper disappears** (USB drive unmounted, folder renamed, file deleted between scan and apply) — library becomes empty, timer disarms, apply reports `Wallpaper file no longer exists`. Tests: Task 4 `scan_missing_dir_is_empty`, Task 9 `apply_missing_file_errors`, `missing_dir_disarms_timer`.
 3. **Malformed or hand-edited `config.json` / `active-state.json`** (invalid JSON, wrong types, extra keys, half-written file) — defaults load, unknown keys survive the next write, writes are atomic. Tests: Task 3 `invalid_json_loads_defaults`, `unknown_keys_preserved_on_persist`, `persist_is_atomic`.
-4. **Plasma not on D-Bus yet (autostart) or restarting mid-session** — startup restore and the timer wait for Plasma instead of giving up; a failed rotation still reschedules. Tests: Task 9 `failed_rotation_keeps_timer_armed`, Task 10 `plasma_wait_runs_startup_once_ready`.
-5. **Very large library (1000+ images)** — window-open memory stays ≤ 120 MB because only visible rows render and decoded thumbnails are LRU-evicted. Tests: Task 14 `lru_evicts_least_recent`, `visible_rows_only_covers_viewport`; Task 20 measurement with 1000 fixtures.
+4. **Plasma not on D-Bus yet (autostart) or restarting mid-session** — startup restore and the timer wait for Plasma instead of giving up; a failed rotation still reschedules. Tests: Task 9 `failed_rotation_keeps_timer_armed`, Task 10b `plasma_wait_runs_startup_once_ready`.
+5. **Very large library (1000+ images)** — window-open memory (daemon + window) stays ≤ 120 MB because only visible rows render, decoded thumbnails are LRU-evicted, and the library crosses the socket only when it changes (`library_rev`). Tests: Task 14 `lru_evicts_least_recent`, Task 11 `visible_rows_only_covers_viewport`; Task 20 measurement with 1000 fixtures.
 
 ---
 
@@ -40,8 +44,9 @@
 
 ```
 Cargo.toml, Cargo.lock, rust-toolchain.toml
-src/main.rs                 bin: args, APPIMAGE_EXIT_AFTER_INSTALL, single instance, start runtime
-src/lib.rs                  pub mod core, imaging, plasma, update, app, ui
+src/main.rs                 bin: args → `--window` (window::run) or daemon (APPIMAGE_EXIT_AFTER_INSTALL, single instance, daemon::run)
+src/lib.rs                  pub mod core, imaging, plasma, ipc, daemon, update, window, ui; #[cfg(test)] mod test_support
+src/test_support.rs         FakeDesktop + temp-HOME library fixture (moved out of Task 9's tests in Task 10b)
 src/core/mod.rs             Core (state + operations; no GPUI)
 src/core/paths.rs           Paths from $HOME
 src/core/js.rs              JS-compat helpers (parseInt, truthiness, toFixed, path.resolve, pathToFileURL)
@@ -53,13 +58,16 @@ src/core/rotation.rs        recents, targets, delays, startup action
 src/core/autostart.rs       autostart .desktop entry
 src/imaging/{mod,split,thumbs}.rs
 src/plasma.rs               Desktop trait, PlasmaDesktop (zbus), desktop script
+src/ipc/{mod,proto,framing,instance}.rs   protocol messages + snapshot views, JSON-lines framing, socket path + single instance
+src/daemon/{mod,state,window_slot,run,workers,updater,tray,notify,desktop_entry}.rs   GPUI-free daemon
 src/update/{mod,bridge}.rs  self-update (from sai-rs) + latest-linux.yml
 src/bin/gen-latest-yml.rs   release helper
-src/app/{mod,runtime,tray,instance,notify,window,desktop_entry}.rs
+src/window/{mod,client,model}.rs          `--window` process: CoreClient (socket), ClientModel (GPUI entity), window open/close
 src/ui/{theme,text,geometry,scrollbar,image_cache,titlebar,hero,sidebar,gallery,main_view}.rs
 src/ui/controls/{button,switch,slider,text_input,number_input,select,search_input,tooltip}.rs
 assets/logo.png (copy of public/imgs/logo.png), assets/icons/icon_{32,48,64,128,256,512}.png
 packaging/linux/{AppRun,wallpaper-shuffler.desktop}, scripts/build-appimage.sh
+scripts/headless/{run.sh,shot.py,fake-plasma.py,mem.sh}   dev-only headless GUI harness (Task 11)
 .github/workflows/{ci.yml,release.yml}
 docs/superpowers/notes/2026-12-20-measurements.md   spike + final memory numbers
 ```
@@ -76,7 +84,7 @@ Decides process model A vs B. Nothing from the spike is kept except the measurem
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: the decision "model A" (or a stop). Later tasks assume A.
+- Produces: the decision. **Outcome (done, commit 90bcf07): model B** — hidden 8 MB, after window open/close 75–113 MB even with `malloc_trim`. Tasks 10a–20 below are written for model B.
 
 - [ ] **Step 1: Write the spike.** `spike/Cargo.toml`: `gpui`, `gpui_platform` as in Global Constraints, `ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }`, `async-channel = "2"`, `libc = "0.2"`, `image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }`, plus `[profile.release]` copied from sai-rs (`lto = "fat"`, `codegen-units = 1`, `strip = true`). `main.rs`:
   - `gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(...)` — no window at start.
@@ -99,7 +107,7 @@ Decides process model A vs B. Nothing from the spike is kept except the measurem
 
 - [ ] **Step 4: Decide.**
   - **Model A** if (b) ≤ 30 MB on Wayland (with or without `--trim`; if only with, later tasks call `malloc_trim(0)` after window close and after every apply — Task 10 and Task 18 already include this).
-  - **Model B needed** if (b) > 30 MB even with `--trim` (e.g. GPUI keeps the wgpu device after the last window). Then **stop and report to the owner** with the numbers; do not continue. What B would change, for the owner's decision: the default process becomes a daemon that never initializes GPUI (Core, timer, ksni tray, plasma D-Bus, updater check, single-instance socket = Tasks 2–10, 16–17 minus GPUI); the same binary run with `--window` is the GPUI process, spawned by the daemon on Show, talking to it over the instance socket with line-delimited JSON (daemon → `AppSnapshot`; window → the commands that `AppModel` exposes in Task 10). Tasks 10–15 would consume a `CoreClient` instead of `AppModel`; closing the window exits the GUI process; Task 16's close-to-tray becomes "GUI exits, daemon stays". The plan would be revised before continuing.
+  - **Model B needed** if (b) > 30 MB even with `--trim` (e.g. GPUI keeps the wgpu device after the last window). Then **stop and report to the owner** with the numbers; do not continue. What B would change, for the owner's decision: the default process becomes a daemon that never initializes GPUI (Core, timer, ksni tray, plasma D-Bus, updater check, single-instance socket = Tasks 2–10, 16–17 minus GPUI); the same binary run with `--window` is the GPUI process, spawned by the daemon on Show, talking to it over the instance socket with line-delimited JSON (daemon → `AppSnapshot`; window → the commands that `AppModel` exposes in Task 10). Tasks 10–15 would consume a `CoreClient` instead of `AppModel`; closing the window exits the GUI process; Task 16's close-to-tray becomes "GUI exits, daemon stays". The plan would be revised before continuing. *(Done: B was needed; see Tasks 10a–10b and 11–17.)*
 
 - [ ] **Step 5: Record and clean up.** Write the numbers (a–d, baseline, which model, whether `--trim` mattered) as a table in `docs/superpowers/notes/2026-12-20-measurements.md`. `rm -rf spike`. Commit:
 ```bash
@@ -417,104 +425,283 @@ pub fn run_apply(job: ApplyJob, desktop: &dyn Desktop, stamp_ms: i64) -> Result<
 
 ---
 
-### Task 10: GPUI runtime (no window yet)
+### Task 10a: IPC protocol and instance socket
 
-**Files:** Create `src/app/{mod,runtime}.rs`; modify `src/main.rs`.
+One Unix socket per HOME carries both the second-instance "show" and the window channel; the first line of every connection says which it is. Framing is one compact JSON object per line (`serde_json::to_string` + `\n`, UTF-8), max 16 MiB per line; a line that fails to parse closes that connection. Same binary on both ends, so no compatibility shims beyond the `Attach.version` check.
+
+**Files:** Create `src/ipc/{mod,proto,framing,instance}.rs`; modify `src/lib.rs` (`pub mod ipc`).
 
 **Interfaces:**
-- Consumes: `Core`, `run_apply`, `PlasmaDesktop`, `generate_thumbnail`.
-- Produces (`app::runtime`):
+- Consumes: `Config`, `RotationMode::as_str/parse`, `SortMode::as_str/parse`, `SettingsPatch`, `WallpaperItem`, `CurrentRecord`, `DependencyStatus` (Tasks 3, 4, 8, 9 — unchanged; views below mirror them so core types need no serde derives).
+- Produces (`ipc::proto`, all `#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]`):
 ```rust
-pub struct AppModel { pub core: Core, pub busy_label: Option<SharedString>, pub updater: UpdaterView, /* + private: timer Task, desktop Arc<PlasmaDesktop>, thumb queue, tray handle, window handle, window memory */ }
-impl gpui::Global for /* Entity<AppModel> wrapper */ AppHandle {}
-pub fn init(cx: &mut App, opts: StartOptions);                      // bootstrap (main.js:1101-1166 order)
-impl AppModel {
-  pub fn apply_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Task<Result<(), String>>;   // "manual" + arm_timer(force)
-  pub fn shuffle(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>>;
-  pub fn cycle(&mut self, direction: i64, cx: &mut Context<Self>) -> Task<Result<(), String>>;
-  pub fn update_settings(&mut self, patch: SettingsPatch, cx: &mut Context<Self>);
-  pub fn choose_folder(&mut self, cx: &mut Context<Self>) -> Task<Option<()>>;   // None = cancelled
-  pub fn refresh(&mut self, cx: &mut Context<Self>) -> Task<()>;                 // deps + library + arm_timer(false) (get-app-state / refresh-state)
-  pub fn toggle_rotation(&mut self, cx: &mut Context<Self>);                     // tray Pause/Resume
-  pub fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>);
-  pub fn queue_thumbnails(&mut self, cx: &mut Context<Self>);                    // only while a window is open
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {                       // window/second-instance → daemon
+  Show,                                    // second launch: open or activate the window; daemon then closes the connection
+  Attach { pid: u32, version: String },    // first line of a --window process (version = CARGO_PKG_VERSION)
+  Command { id: u64, cmd: Command },
+  Detach { memory: WindowMemory },         // last line before the window process exits on close
 }
-pub struct StartOptions { pub hidden: bool }
-// Pure decision points, so the GPUI glue stays thin and the rules are unit-tested:
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Command {
+  ApplyPath { path: String }, Shuffle, Cycle { direction: i64 }, Refresh,
+  UpdateSettings { patch: SettingsPatchView }, SetWallpaperDir { path: String },
+  CheckUpdates, RestartToUpdate,
+}
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonMsg {                       // daemon → window
+  Welcome { snapshot: AppSnapshot, memory: Option<WindowMemory> },  // reply to Attach; snapshot.library is Some
+  Snapshot { snapshot: AppSnapshot },      // pushed when state changed; library is Some only if library_rev changed
+  ThumbReady { path: String, thumb: String },
+  Reply { id: u64, error: Option<String> }, // None = success; Some(msg) feeds the window's error toast
+  Activate,                                // bring the window to front
+  Reject { reason: String },               // attach refused (another window, version mismatch); window exits 0
+}
+pub struct AppSnapshot {
+  pub config: ConfigView, pub library_rev: u64, pub library: Option<Vec<ItemView>>,
+  pub current: Option<CurrentView>, pub folder_total_size: u64, pub deps: DepsView,
+  pub updater: UpdaterView, pub next_run_at: Option<i64> /* Some iff the timer is armed */,
+  pub is_applying: bool, pub last_error: Option<String>,
+}
+pub struct ConfigView { pub wallpaper_dir: String, pub auto_rotate: bool, pub interval_minutes: i64,
+  pub rotation_mode: String /* RotationMode::as_str */, pub avoid_immediate_repeats: bool, pub autostart: bool,
+  pub sort_mode: String /* SortMode::as_str */, pub last_applied_at: Option<f64> }
+pub struct ItemView { pub name: String, pub path: String, pub size: u64, pub modified_at: f64, pub thumb: Option<String> }
+pub struct CurrentView { pub name: String, pub path: String, pub size: Option<u64>, pub thumb: Option<String> }
+pub struct DepsView { pub ready: bool, pub message: String }
+pub struct UpdaterView { pub is_supported: bool, pub status: String, pub error: Option<String>,
+  pub progress_percent: Option<f64>, pub update_available: bool, pub update_downloaded: bool }   // Default: all false/empty/None
+pub struct SettingsPatchView { pub auto_rotate: Option<bool>, pub interval_minutes: Option<i64>, pub rotation_mode: Option<String>,
+  pub sort_mode: Option<String>, pub avoid_immediate_repeats: Option<bool>, pub autostart: Option<bool> }
+pub struct WindowMemory { pub bounds: Option<BoundsView>, pub maximized: bool, pub search: String, pub scroll_y: f32 }  // Default
+pub struct BoundsView { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+```
+  Conversions: `From<&Config> for ConfigView`, `From<&WallpaperItem> for ItemView`, `From<ItemView> for WallpaperItem`, `From<&CurrentRecord> for CurrentView`, `From<CurrentView> for CurrentRecord`, `From<&DependencyStatus> for DepsView`, `From<&SettingsPatch> for SettingsPatchView`, `SettingsPatchView::into_patch(self) -> SettingsPatch` (unknown mode strings → `None`). Paths cross as `to_string_lossy()` strings (a non-UTF-8 file name then fails apply with `Wallpaper file no longer exists`).
+- Produces (`ipc::framing`): `pub const MAX_LINE: usize = 16 * 1024 * 1024;` `pub fn write_msg<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()>` (compact JSON, `\n`, flush); `pub struct LineReader<R: Read>`; `LineReader::new(r: R) -> Self`; `pub fn next<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>>` (`Ok(None)` on EOF at a line boundary; `UnexpectedEof` for a partial last line; `InvalidData` for bad JSON or a line longer than `MAX_LINE`, read through `BufRead::take` so it never buffers more).
+- Produces (`ipc::instance`): `pub fn runtime_dir() -> PathBuf` (`$XDG_RUNTIME_DIR`, else `std::env::temp_dir()`); `pub fn socket_path(runtime_dir: &Path, config_dir: &Path) -> PathBuf` = `runtime_dir/wallpaper-shuffler-<first 12 hex of sha1(config_dir)>.sock` (one instance per HOME, like Electron's per-userData lock; isolated test HOMEs don't collide with the owner's app); `pub enum Instance { Primary(UnixListener), Forwarded }`; `pub fn acquire(path: &Path) -> io::Result<Instance>`; `pub fn connect(path: &Path) -> io::Result<UnixStream>`.
+
+- [ ] **Step 1: Write failing tests.**
+```rust
+#[test] fn json_shape_is_pinned() {
+    use serde_json::to_string;
+    assert_eq!(to_string(&ClientMsg::Show).unwrap(), r#"{"type":"show"}"#);
+    assert_eq!(to_string(&ClientMsg::Command { id: 7, cmd: Command::Cycle { direction: -1 } }).unwrap(),
+               r#"{"type":"command","id":7,"cmd":{"kind":"cycle","direction":-1}}"#);
+    assert_eq!(to_string(&ClientMsg::Command { id: 8, cmd: Command::Shuffle }).unwrap(),
+               r#"{"type":"command","id":8,"cmd":{"kind":"shuffle"}}"#);
+    assert_eq!(to_string(&DaemonMsg::Reply { id: 7, error: None }).unwrap(), r#"{"type":"reply","id":7,"error":null}"#);
+    assert_eq!(to_string(&DaemonMsg::Activate).unwrap(), r#"{"type":"activate"}"#);
+}
+```
+  - `client_msgs_round_trip`: every `ClientMsg` variant (Attach with pid 42; `UpdateSettings` with all six fields set; Detach with bounds `{10,20,1380,920}`, `maximized: true`, search `"Été 🌅"`, `scroll_y: 512.5`) → `to_string` → `from_str` == original.
+  - `daemon_msgs_round_trip`: `Welcome` with a 3-item library and `memory: None`; `Snapshot` with `library: None`; `ThumbReady`; `Reject { reason: "window already open" }`.
+  - `views_convert_from_core`: `ConfigView::from(&normalize(&json!({}), dir, cwd))` has `rotation_mode == "shuffle"`, `sort_mode == "name-asc"`, `interval_minutes == 30`; `ItemView` → `WallpaperItem` → `ItemView` is identity; `SettingsPatchView { rotation_mode: Some("bogus".into()), ..Default::default() }.into_patch().rotation_mode == None`; `Some("sequential")` → `Some(RotationMode::Sequential)`.
+  - `framing_reads_lines_and_eof`: two messages written with `write_msg` into a `Vec<u8>` → `LineReader` yields both, then `Ok(None)`; bytes `{"type":"show"}` without `\n` → `Err` kind `UnexpectedEof`.
+  - `framing_rejects_bad_json_and_oversize`: `b"{nope}\n"` → `InvalidData`; `{"type":"bogus"}\n` → `InvalidData`; a line of `MAX_LINE + 1` bytes → `InvalidData`.
+  - `socket_path_per_home`: two config dirs → different paths, same dir → same path, file name starts `wallpaper-shuffler-` and ends `.sock`.
+  - `second_instance_forwards_show`: in a temp runtime dir, `acquire` → `Primary`, second `acquire` → `Forwarded`; the listener accepts and `LineReader` reads `ClientMsg::Show`.
+  - `stale_socket_becomes_primary`: bind a listener and drop it (file left behind) → `acquire` → `Primary`.
+
+- [ ] **Step 2: Run to fail.** `nice -n 19 taskset -c 0-3 cargo test --lib ipc::` — FAIL.
+
+- [ ] **Step 3: Implement.** `acquire`: try `connect` → on success `write_msg(ClientMsg::Show)` → `Forwarded`. On `ConnectionRefused`/`NotFound`: `bind`; on `AddrInUse` remove the file and `bind` once more (stale socket); set mode 0600. Do not remove before the first bind attempt (two racing launches would delete each other's socket).
+
+- [ ] **Step 4: Run tests.** PASS; clippy clean.
+
+- [ ] **Step 5: Commit** `git commit -m "feat(ipc): JSON-lines protocol, snapshot views and per-HOME instance socket"`.
+
+---
+
+### Task 10b: Daemon runtime (no GPUI)
+
+Executor: **std threads + `std::sync::mpsc`** — no async runtime and no new dependency. The daemon logic is a sans-IO state machine (`DaemonState::handle(event) -> Vec<Effect>`); a thin shell (`daemon::run`) owns sockets, threads and the clock, and blocks on `rx.recv_timeout(next_deadline − now)`. ksni (blocking API; its own thread) and zbus blocking connections (their own async-io executor thread, already in Task 2's features) feed the same channel. `async-channel` stays for the window side.
+
+**Files:** Create `src/daemon/{mod,state,window_slot,run,workers,updater}.rs`, `src/test_support.rs`; modify `src/main.rs`, `src/lib.rs`, `src/core/mod.rs` (tests only), `.github/workflows/ci.yml`.
+
+**Interfaces:**
+- Consumes: `Core` and its methods, `ApplyJob`, `ApplyDone`, `run_apply`, `Desktop`, `PlasmaDesktop`, `NOT_READY_MESSAGE`, `generate_thumbnail`, `thumbnail_path`, all of `ipc`.
+- Produces (`daemon::window_slot`, pure):
+```rust
+pub type ConnId = u64;
+pub const SPAWN_TIMEOUT_MS: i64 = 10_000;
+pub enum WindowSlot { Empty, Spawning { pid: u32, since_ms: i64 }, Attached { conn: ConnId, pid: u32 } }
+pub enum ShowAction { Spawn, Activate(ConnId), Ignore }
+pub enum AttachAction { Accept, Reject(&'static str) }   // "window already open" | "version mismatch"
+impl WindowSlot {
+  pub fn on_show(&self, now: i64) -> ShowAction;          // Empty or Spawning older than SPAWN_TIMEOUT_MS → Spawn; Spawning → Ignore; Attached → Activate
+  pub fn on_spawned(&mut self, pid: u32, now: i64);       // → Spawning
+  pub fn on_attach(&mut self, conn: ConnId, pid: u32, version_ok: bool) -> AttachAction; // Attached → Reject; !version_ok → Reject; else Attached
+  pub fn on_closed(&mut self, conn: ConnId) -> bool;      // true (and → Empty) iff conn is the attached window
+  pub fn on_process_exit(&mut self, pid: u32);            // Spawning{pid} → Empty (crashed before attaching)
+}
+```
+- Produces (`daemon::state`, sans-IO):
+```rust
+pub enum TrayCommand { Show, ShuffleNow, ToggleRotation, SetAutostart(bool), Quit }   // menu wiring in Task 16
+pub enum UpdaterEvent { Checking, UpToDate, Found, Progress(f64), Downloaded(PathBuf), Error(String) } // real source in Task 17
+pub enum DaemonEvent {
+  Client { conn: ConnId, msg: ClientMsg }, ConnClosed { conn: ConnId },
+  Tray(TrayCommand), Deps(DependencyStatus), ApplyFinished(Result<ApplyDone, String>),
+  ThumbDone { gen: u64, source: PathBuf, thumb: PathBuf }, Updater(UpdaterEvent),
+  WindowSpawned { pid: u32 }, WindowSpawnFailed(String), WindowExited { pid: u32 }, Tick,
+}
+pub enum Effect {
+  Send { conn: ConnId, msg: DaemonMsg }, Close { conn: ConnId }, SpawnWindow,
+  RunApply(ApplyJob), CheckDeps, QueueThumbs { gen: u64, jobs: Vec<(PathBuf /*source*/, PathBuf /*dest*/)> }, CancelThumbs,
+  StartUpdateCheck, InstallUpdate(PathBuf), RefreshTray(TrayState), ReconcileAutostart(bool), ShowTrayHint, MallocTrim, Exit,
+}
+pub struct TrayState { pub auto_rotate: bool, pub autostart: bool }
+pub struct StartOptions { pub hidden: bool, pub fake_updates: bool, pub updates_supported: bool, pub has_tray: bool }
+pub enum ApplyOrigin { Command { conn: ConnId, id: u64 }, Tray, Timer, Startup }
+pub const PLASMA_POLL_MS: i64 = 2_000;
+pub const UPDATE_CHECK_DELAY_MS: i64 = 3_000;
+pub struct DaemonState { pub core: Core, pub slot: WindowSlot, pub memory: Option<WindowMemory>, pub updater: UpdaterView, /* private: library_rev, pushed_rev, last_pushed: Option<AppSnapshot>, in_flight: Option<ApplyOrigin>, startup_done, plasma_poll_at, update_check_at, fake_update_started_at, thumb_gen, detached: bool, opts */ }
+impl DaemonState {
+  pub fn new(core: Core, opts: StartOptions, now: i64) -> (DaemonState, Vec<Effect>); // [CheckDeps, ReconcileAutostart(cfg.autostart), RefreshTray, SpawnWindow unless hidden]; arm_timer(now,false); schedules update check at now+3000 if supported
+  pub fn handle(&mut self, ev: DaemonEvent, now: i64, rng: &mut dyn FnMut(usize) -> usize) -> Vec<Effect>;
+  pub fn next_deadline(&self) -> Option<i64>;  // min(next_run_at, plasma_poll_at, update_check_at, next fake-update step, spawn timeout)
+  pub fn snapshot(&self, include_library: bool) -> AppSnapshot;
+}
+// Pure rules kept from the previous revision (same tests):
 pub enum PollOutcome { KeepWaiting, RunStartup }
 pub fn on_plasma_poll(core: &mut Core, status: DependencyStatus, startup_done: &mut bool) -> PollOutcome; // stores status; RunStartup exactly once
 pub enum FireOutcome { Skip, Rotate }
 pub fn on_timer_fire(core: &Core) -> FireOutcome;            // Skip while is_applying (main.js:697)
 pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> Option<i64>; // sets last_error on Err, always re-arms with force_full
 ```
-- `UpdaterView` is a placeholder struct here (filled in Task 11/17).
+- Produces (`daemon::updater`): `pub fn fake_view(elapsed_ms: i64) -> UpdaterView` and `pub const FAKE_STEPS_MS: [i64; 5] = [900, 1600, 2200, 2800, 3400];` `pub fn apply_updater_event(view: &mut UpdaterView, ev: &UpdaterEvent)` (Task 17 adds its tests and real source).
+- Produces (`daemon::run`): `pub fn run(listener: UnixListener, core: Core, opts: StartOptions) -> !`.
+- Produces (`test_support`, `#[cfg(test)] pub(crate)`): `FakeDesktop { ready: bool, fail: Option<String>, calls: Mutex<Vec<(String, String)>> }` implementing `Desktop`, and `fn temp_home_with_library(n: usize) -> (tempfile::TempDir, Paths)` (tiny PNGs in the default wallpaper dir). **Extra from Core (B needs it):** move Task 9's `FakeDesktop` and fixture helper here unchanged and point Task 9's tests at them; no Core API changes.
 
-- [ ] **Step 1: Write failing tests** in `src/app/runtime.rs` (a `Core` over a temp HOME, no GPUI):
-  - `plasma_wait_runs_startup_once_ready`: polls with not-ready, not-ready, ready, ready → `KeepWaiting, KeepWaiting, RunStartup, KeepWaiting`; `core.deps.ready` follows the last status.
-  - `timer_fire_skips_while_applying`: `is_applying = true` → `Skip`.
-  - `timer_fire_reschedules_on_failure`: `after_rotation(Err("boom"))` → `last_error == Some("boom")` and returns `Some(interval_ms)`; `Ok` → also `Some(interval_ms)`.
+Event handling rules (`handle`), all from `main.js` IPC handlers (`main.js:1190-1262`) and the timer (`main.js:677-713`):
+- `Client Show` → `Close{conn}` + `slot.on_show`: `Spawn` → `SpawnWindow`; `Activate(c)` → `Send{c, Activate}`; `Ignore` → nothing.
+- `Client Attach` → `on_attach(version == CARGO_PKG_VERSION)`: Accept → `Send Welcome{snapshot(true), memory.clone()}` + `QueueThumbs` (new gen; every library item whose `thumb` is `None`, the current item first, then library order; dest = `thumbnail_path`); Reject(r) → `Send Reject{r}` + `Close`, and `Send Activate` to the attached window.
+- `Client Command` from a conn that is not the attached window → `Close{conn}`. Otherwise:
+  - `ApplyPath` → `begin_apply(path, User{reason:"manual"})`; `Shuffle` → `shuffle_job`; `Cycle{d}` → `cycle_job(if d < 0 {-1} else {1})`. `Err(e)` → `Send Reply{id, Some(e)}` at once. `Ok(job)` → `RunApply(job)`, `in_flight = Command{conn,id}`; the reply waits for `ApplyFinished`.
+  - `Refresh` → `CheckDeps`, `refresh_library`, `arm_timer(now,false)`, reply `None` at once (deps land later as a pushed snapshot).
+  - `UpdateSettings{patch}` → `core.update_settings(patch.into_patch())`; `arm_timer(now, outcome.reset_delay)`; `autostart_changed` → `ReconcileAutostart(cfg.autostart)`; `RefreshTray`; reply `None`.
+  - `SetWallpaperDir{path}` → `set_wallpaper_dir`, `arm_timer(now,false)`, reply `None`.
+  - `CheckUpdates` → fake: restart the fake timeline; real: `StartUpdateCheck` unless downloaded; reply `None`. `RestartToUpdate` → fake: updater = `{status: "Simulated restart complete.", flags cleared}`; real with a downloaded path → `InstallUpdate(path)` (Task 17 runs it then exits); reply `None`.
+- `ApplyFinished(r)` → `finish_apply(r)` then by origin: `Command` → `Reply{id, r.err()}`, success → `arm_timer(now,true)`; `Tray` → success → `arm_timer(now,true)`; `Timer` → `after_rotation`; `Startup` → `arm_timer(now,false)`. Always `MallocTrim` and `RefreshTray`.
+- `Tick` → if `next_run_at <= now`: `on_timer_fire` → `Rotate` → `rotation_job` → `RunApply` (origin `Timer`; a job error goes through `after_rotation(Err)`); `Skip` → `arm_timer(now,true)`. If `plasma_poll_at <= now` → `CheckDeps`. Update check / fake steps when due. `Spawning` past timeout → `Empty`.
+- `Deps(s)` → `on_plasma_poll`; `RunStartup` → `startup_job`: `Some(Ok(job))` → `RunApply` (origin `Startup`); `Some(Err(e))` → `last_error = Some(e)` and `arm_timer(now,false)`; `None` → `arm_timer(now,false)`; not ready → `plasma_poll_at = now + PLASMA_POLL_MS` (never give up).
+- `ThumbDone{gen, source, thumb}` with the current gen → set that item's `thumb` in `core.library` (`Arc::make_mut`; does **not** bump `library_rev`) and `Send ThumbReady` to the attached window. Stale gen → ignored.
+- `Client Detach{memory}` → store memory, mark detached. `ConnClosed` of the attached window → slot `Empty`, `CancelThumbs`, `MallocTrim`; if detached → `ShowTrayHint` (Task 16 decides once-only); if `!opts.has_tray` → `Exit` (`main.js:835-837`). Closed without Detach (window crashed) → memory unchanged, no hint, daemon keeps running.
+- `WindowSpawned{pid}` → `on_spawned`; `WindowSpawnFailed(e)` → `last_error = Some(e)`, slot `Empty`; `WindowExited{pid}` → `on_process_exit`.
+- `Tray(..)` handled in Task 16 (until then `Show` → as `Client Show` without a conn; `Quit` → `Exit`).
+- End of every `handle`: if a window is attached, `let s = snapshot(false)`; if `s != last_pushed` or `library_rev != pushed_rev` → `Send Snapshot{snapshot(library_rev != pushed_rev)}` and remember both. `library_rev` bumps after `Core::load`, `refresh_library`, `update_settings`, `set_wallpaper_dir`; a bump while attached also emits `QueueThumbs` with a new gen.
 
-- [ ] **Step 2: Run to fail.** `nice -n 19 taskset -c 0-3 cargo test --lib app::runtime` — FAIL.
+Shell (`run`): accept thread → per connection a reader thread (`LineReader<ClientMsg>` → `Client` events, EOF/error → `ConnClosed`) and a writer kept in the shell's `HashMap<ConnId, UnixStream>` (`set_write_timeout(2 s)`; a write error drops that connection and emits `ConnClosed`). One desktop worker thread owns `PlasmaDesktop` and serves `CheckDeps` (→ `Deps`) and `RunApply` (→ `run_apply(job, &desktop, now_ms)` → `ApplyFinished`) in order. One thumbnail worker: FIFO, checks an `AtomicU64` gen before each job, skips existing dests, ignores failures, emits `ThumbDone` on success. `SpawnWindow` → `Command::new(std::env::current_exe()).arg("--window").spawn()` (inherits env; inside an AppImage `current_exe` is in the live mount) → `WindowSpawned{pid}` and a waiter thread → `WindowExited`; spawn error → `WindowSpawnFailed`. `MallocTrim` → `unsafe { libc::malloc_trim(0) }`. `Exit` → remove the socket file, `process::exit(0)`. `WALLPAPER_SHUFFLER_DEBUG_LOG=1` logs events/effects (not snapshots) to stderr.
 
-- [ ] **Step 3: Implement.**
-  - `main.rs`: `gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(|cx| app::runtime::init(cx, opts))`.
-  - Bootstrap order (exact): `ensure_dirs` → updater setup (Task 17) → `Core::load` → autostart reconcile (Task 16) → deps → startup job → tray (Task 16) → window unless hidden (Task 11) → `arm_timer(now, false)` → update check after 3000 ms (Task 17).
-  - Deps are fetched on the background executor. If not ready: poll every `PLASMA_POLL = 2 s` until ready, then run the startup job and `arm_timer(now, false)`. Never give up.
-  - Applies run on `cx.background_executor()`; one at a time (`Core::is_applying`). After each apply and after window close: `unsafe { libc::malloc_trim(0) }`.
-  - Timer: one `Task` stored on the model, replaced on every arm (`arm_timer` returns the delay; `cx.spawn` + `timer(Duration::from_millis(delay))`). On fire: if not applying → rotation job; success → `arm_timer(force_full=true)`; failure → `last_error`; then notify + tray refresh; if not rescheduled → `arm_timer(true)` (main.js:694-713).
-  - Thumbnails: a single background worker processes a FIFO of jobs keyed by thumbnail path (like `pendingThumbnailJobs`), skips existing files, updates the item's `thumb` on success, ignores failures. Queued only while a window is open (keeps idle memory flat; Electron's eager generation is invisible to the user).
-  - Fake rotation smoke: `WALLPAPER_SHUFFLER_DEBUG_LOG=1` logs timer arms/fires to stderr.
+`main.rs` (this task): `--window` → `window::run()` (Task 11; until then `exit(2)`), `--hidden` → hidden, every other argument ignored (`--no-sandbox`, `%U`, …; `DESKTOPINTEGRATION` ignored). Daemon path: `Paths::from_env()`, `acquire(socket_path(runtime_dir(), &paths.config_dir))` → `Forwarded` → exit 0; `Primary` → `ensure_dirs` → `Core::load(paths, DependencyStatus { ready: false, message: NOT_READY_MESSAGE.into() })` → `daemon::run`. `fake_updates` = `WALLPAPER_SHUFFLER_FAKE_UPDATES` set; `updates_supported` = fake (Task 17 adds AppImage detection); `has_tray` = false (Task 16).
 
-- [ ] **Step 4: Run tests.** PASS.
+- [ ] **Step 1: Move test support.** Move Task 9's `FakeDesktop` and fixture setup into `src/test_support.rs` and update Task 9's tests to use them. Run `nice -n 19 taskset -c 0-3 cargo test --lib core::` — Expected: PASS (unchanged count).
 
-- [ ] **Step 5: Smoke run.** Back up the owner's config dir and cache (`cp -a ~/.config/wallpaper-shuffler /tmp/ws-config-bak; cp -a ~/.cache/wallpaper-shuffler /tmp/ws-cache-bak`). Use an isolated HOME instead of the owner's: `T=$(mktemp -d); mkdir -p "$T/Pictures/Wallpapers/Double Screen"; cp <3 wallpapers> "$T/Pictures/Wallpapers/Double Screen/"`; write `$T/.config/wallpaper-shuffler/config.json` with `autoRotate: true, intervalMinutes: 1`. Run `HOME=$T WALLPAPER_SHUFFLER_DEBUG_LOG=1 nice -n 19 taskset -c 0-3 cargo run -- --hidden`. Expected: the wallpaper changes within 60 s and again a minute later; `$T/.cache/wallpaper-shuffler` holds exactly one `left-*.png`/`right-*.png` pair. Ctrl-C, then restore the owner's wallpaper by re-applying their `active-state.json` outputs (Task 8 Step 5 helper).
+- [ ] **Step 2: Write failing tests** (`daemon::window_slot`, `daemon::state`, `daemon::updater`; `Core` over `temp_home_with_library(3)`, `FakeDesktop { ready: true, .. }`, `rng = |n| 0`):
+  - Kept: `plasma_wait_runs_startup_once_ready` (polls not-ready, not-ready, ready, ready → `KeepWaiting, KeepWaiting, RunStartup, KeepWaiting`; `core.deps.ready` follows the last status), `timer_fire_skips_while_applying`, `timer_fire_reschedules_on_failure` (`after_rotation(Err("boom"))` → `last_error == Some("boom")`, returns `Some(interval_ms)`; `Ok` → `Some(interval_ms)`).
+  - `show_spawns_once_then_ignores_until_attach`: `Empty.on_show(0) == Spawn`; after `on_spawned(9, 0)`: `on_show(5_000) == Ignore`, `on_show(10_000) == Spawn`.
+  - `show_activates_attached_window`; `second_attach_rejected` (`Reject("window already open")`); `version_mismatch_rejected` (`Reject("version mismatch")`); `spawned_process_exit_before_attach_empties_slot`.
+  - `attach_sends_welcome_with_library_and_memory`: Attach → effects start with `Send Welcome` whose `snapshot.library.unwrap().len() == 3` and `memory == None`, then `QueueThumbs` with 3 jobs; after `Detach{M}` + `ConnClosed` and a new Attach → `Welcome.memory == Some(M)`.
+  - `apply_command_replies_after_finish`: `Command{5, ApplyPath(lib[1])}` → effects contain `RunApply(job)` and no `Reply`; run `run_apply(job, &fake, 1)` and feed `ApplyFinished` → effects contain `Send Reply{5, None}` and a `Snapshot` with `current.path == lib[1]`, `is_applying == false`, `next_run_at == Some(now + 30*60_000)` (auto_rotate on in the fixture config); `fake.calls.len() == 1`.
+  - `apply_command_error_replies_immediately`: `ApplyPath("/nope.png")` → `Reply{id, Some("Wallpaper file no longer exists")}`, no `RunApply`.
+  - `busy_daemon_rejects_second_apply`: with an apply in flight, `Shuffle` → `Reply{id, Some("Wallpaper update already in progress")}`.
+  - `failed_apply_reply_carries_error`: `FakeDesktop { fail: Some("boom") }` → `Reply{id, Some("boom")}` and the pushed snapshot has `last_error == Some("boom")`.
+  - `settings_command_resets_timer_and_reconciles_autostart`: `UpdateSettings{interval_minutes: 45}` → `next_run_at == Some(now + 45*60_000)`; `{autostart: false}` → effects contain `ReconcileAutostart(false)` and `RefreshTray`.
+  - `snapshot_pushed_only_on_change`: after attach, two `Tick`s with nothing due → no `Send Snapshot`; `Refresh` → a `Snapshot` with `library: Some(_)`; the next change (e.g. `Deps` not-ready) → `Snapshot` with `library: None`.
+  - `commands_from_unattached_conn_are_dropped`: `Command` on a conn that never attached → `Close{conn}` only.
+  - `thumbs_only_while_attached`: `ConnClosed` emits `CancelThumbs`; a later `ThumbDone` with the old gen → no `Send`.
+  - `detach_then_close_trims_and_hints`: `Detach` then `ConnClosed` → effects contain `MallocTrim` and `ShowTrayHint`.
+  - `window_crash_keeps_daemon_running`: `ConnClosed` without `Detach` → no `Exit`, no `ShowTrayHint`, memory unchanged, slot `Empty`; a later `Client Show` → `SpawnWindow`.
+  - `fake_update_timeline`: `fake_view(0).status == "Checking for updates..."`; `fake_view(900).status == "Update available."`; `fake_view(1600)` → `"Downloading update..."`, `progress_percent == Some(18.0)`; 2200 → 57; 2800 → 100; `fake_view(3400)` → `"Update ready to install."`, `update_downloaded`.
 
-- [ ] **Step 6: Commit** `git commit -m "feat(app): GPUI runtime with rotation timer, Plasma wait and background applies"`. Run cargo-trim.
+- [ ] **Step 3: Run to fail.** `nice -n 19 taskset -c 0-3 cargo test --lib daemon::` — FAIL.
+
+- [ ] **Step 4: Implement** `window_slot`, `state`, `updater::fake_view`, `workers`, `run`, `main.rs` as above. Add to `ci.yml` before `cargo test`: `! grep -rnE '\bgpui(_platform)?\b' src/core src/imaging src/plasma.rs src/ipc src/daemon src/update` (fails the build if the daemon side ever uses GPUI).
+
+- [ ] **Step 5: Run tests.** PASS; clippy clean.
+
+- [ ] **Step 6: Smoke run (real Plasma, no window, no tray yet).** Back up the owner's state (`cp -a ~/.config/wallpaper-shuffler /tmp/ws-config-bak; cp -a ~/.cache/wallpaper-shuffler /tmp/ws-cache-bak`). `T=$(mktemp -d)`, 3 wallpapers in `$T/Pictures/Wallpapers/Double Screen/`, `$T/.config/wallpaper-shuffler/config.json` with `autoRotate: true, intervalMinutes: 1`. Run `HOME=$T WALLPAPER_SHUFFLER_DEBUG_LOG=1 nice -n 19 taskset -c 0-3 cargo run --release -- --hidden > $T/daemon.log 2>&1 &`. Expected: the wallpaper changes within 60 s and again a minute later; `$T/.cache/wallpaper-shuffler` holds one `left-*.png`/`right-*.png` pair; a second `HOME=$T cargo run --release` exits 0 and the log shows `Show` → `SpawnWindow` → `WindowExited` (the `--window` stub exits 2) with the daemon still running; `grep -c libvulkan /proc/$PID/maps` → `0`; PSS + SwapPss after 60 s ≤ 30 MB (record). Kill it; restore the owner's wallpaper by re-applying their `active-state.json` outputs (Task 8 Step 5 helper).
+
+- [ ] **Step 7: Commit** `git commit -m "feat(daemon): GPUI-free daemon with rotation timer, Plasma wait, applies and window slot"`. Run cargo-trim.
 
 ---
 
-### Task 11: UI foundation — theme, fonts, tracked text, window, titlebar, page scroll
+### Task 11: Window process and UI foundation — headless harness, CoreClient, theme, fonts, tracked text, window, titlebar, page scroll
 
-**Files:** Create `src/ui/{mod,theme,text,geometry,scrollbar,titlebar,main_view}.rs`, `src/app/window.rs`, `assets/logo.png`, `assets/icons/icon_{32,48,64,128,256,512}.png`.
+**Files:** Create `scripts/headless/{run.sh,shot.py,fake-plasma.py,mem.sh}`, `src/window/{mod,client,model}.rs`, `src/ui/{mod,theme,text,geometry,scrollbar,titlebar,main_view}.rs`, `assets/logo.png`, `assets/icons/icon_{32,48,64,128,256,512}.png`; modify `src/main.rs` (`--window` → `window::run()`).
 
 **Interfaces:**
-- Consumes: `AppModel`.
-- Produces:
-  - `ui::theme` constants (`gpui::Rgba`/`Hsla`): `BG_BASE #000000`, `SURFACE #0a0a0a`, `SURFACE_STRONG #141414`, `SURFACE_HOVER #1f1f1f`, `BORDER rgba(255,255,255,0.1)`, `BORDER_STRONG rgba(255,255,255,0.2)`, `TEXT_MAIN #ededed`, `TEXT_MUTED #a1a1aa`, `TEXT_FAINT #71717a`, `ACCENT #4338ca`, `ACCENT_LIGHT #6366f1`, `ACCENT_TEXT #ffffff`, `DANGER #ef4444`, `DANGER_BG rgba(239,68,68,0.1)`, `SUCCESS #10b981`, `SUCCESS_BG rgba(16,185,129,0.1)`; `pub const REM: f32 = 16.0; pub fn rem(x: f32) -> Pixels`; `pub fn ui_font() -> gpui::Font` (family + `FontFallbacks`).
+- Consumes: `ipc::{proto::*, framing::*, instance::{connect, socket_path, runtime_dir}}`, `core::format::*`, `core::library::filter`.
+- Produces (`window::client`, no GPUI):
+```rust
+pub enum ClientEvent { Msg(DaemonMsg), Closed }
+pub enum ClientAction { Apply(DaemonMsg), Activate, Exit(i32) }
+pub fn on_client_event(ev: ClientEvent) -> ClientAction;   // Closed → Exit(0); Msg(Reject{..}) → Exit(0); Msg(Activate) → Activate; other Msg → Apply
+pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(5);
+pub struct CoreClient { /* writer: Mutex<UnixStream>, next_id: AtomicU64 */ }
+impl CoreClient {
+  pub fn connect(path: &Path) -> io::Result<(CoreClient, AppSnapshot, Option<WindowMemory>, async_channel::Receiver<ClientEvent>)>;
+     // sends Attach{pid, version}; waits ≤ WELCOME_TIMEOUT for Welcome (Reject or timeout → Err); then a reader thread forwards ClientEvents, ending with Closed
+  pub fn send(&self, msg: &ClientMsg) -> io::Result<()>;
+  pub fn next_id(&self) -> u64;
+}
+```
+- Produces (`window::model`, GPUI):
+```rust
+pub struct ClientModel { pub snap: AppSnapshot /* .library kept None */, pub library: Arc<Vec<WallpaperItem>>, pub current: Option<CurrentRecord>,
+  /* private: client: CoreClient, pending: HashMap<u64, async_channel::Sender<Result<(), String>>> */ }
+impl ClientModel {
+  pub fn command(&mut self, cmd: Command, cx: &mut Context<Self>) -> Task<Result<(), String>>; // send Command{id}, resolve on Reply{id}
+  pub fn apply_msg(&mut self, msg: DaemonMsg, cx: &mut Context<Self>);  // Snapshot (swap library when Some), ThumbReady (patch item + current), Reply → cx.notify()
+  pub fn detach(&self, memory: WindowMemory);                            // blocking write of Detach
+}
+pub fn run() -> ExitCode;   // the --window entry point
+pub fn open_main_window(cx: &mut App, model: Entity<ClientModel>, memory: &WindowMemory);
+```
+  A pending command whose connection drops resolves `Err("Lost connection to Wallpaper Shuffler")` (the window exits right after anyway).
+- Produces (UI, unchanged from the previous revision): `ui::theme` constants (`gpui::Rgba`/`Hsla`): `BG_BASE #000000`, `SURFACE #0a0a0a`, `SURFACE_STRONG #141414`, `SURFACE_HOVER #1f1f1f`, `BORDER rgba(255,255,255,0.1)`, `BORDER_STRONG rgba(255,255,255,0.2)`, `TEXT_MAIN #ededed`, `TEXT_MUTED #a1a1aa`, `TEXT_FAINT #71717a`, `ACCENT #4338ca`, `ACCENT_LIGHT #6366f1`, `ACCENT_TEXT #ffffff`, `DANGER #ef4444`, `DANGER_BG rgba(239,68,68,0.1)`, `SUCCESS #10b981`, `SUCCESS_BG rgba(16,185,129,0.1)`; `pub const REM: f32 = 16.0; pub fn rem(x: f32) -> Pixels`; `pub fn ui_font() -> gpui::Font` (family + `FontFallbacks`).
   - `ui::text::tracked(text: impl Into<SharedString>, size: Pixels, weight: FontWeight, color: Hsla, tracking_em: f32) -> impl IntoElement` — GPUI 0.3 has no letter-spacing: shape each grapheme separately (`window.text_system().shape_line`) inside a `canvas` and advance by glyph width + `tracking_em * size`.
   - `ui::geometry`: `pub fn shell_padding_x(window_w: f32) -> f32` (`clamp(16, 0.028*w, 40)`), `pub fn grid_geometry(content_w: f32) -> GridGeometry { cols, card_w, row_h }`, `pub fn visible_rows(grid_top_in_viewport: f32, viewport_h: f32, row_h: f32, gap: f32, total_rows: usize, overscan: usize) -> Range<usize>`.
   - `ui::scrollbar::page_scrollbar(handle: &ScrollHandle) -> impl IntoElement`.
-  - `app::window::{open_main_window(cx: &mut App), WindowMemory { bounds: Option<Bounds<Pixels>>, maximized: bool, search: String, scroll_y: Pixels }}`.
-  - `ui::main_view::MainView` (`Render`), composing titlebar + scrolled `app-shell`; later tasks add children.
+  - `ui::main_view::MainView` (`Render`, holds `Entity<ClientModel>`), composing titlebar + scrolled `app-shell`; later tasks add children.
+  - `ui::titlebar::pill(u: &UpdaterView) -> (SharedString, SharedString, PillClass)`.
 
-- [ ] **Step 1: Pin the rendered font.** Launch an isolated v2.2.0: `T=$(mktemp -d); HOME=$T ~/AppImages/wallpaper_shuffler.appimage --remote-debugging-port=9333 &`. Use CDP (`chrome-devtools-cli` skill or `curl http://127.0.0.1:9333/json` + websocket) `CSS.getPlatformFontsForNode` on `h1`, `.titlebar-title`, `.button`. Record the family (fontconfig resolves `Segoe UI` → Adwaita Sans, `Helvetica/Arial` → Liberation Sans, `Inter/Roboto/sans-serif` → Noto Sans, so the spec's "Noto Sans" must be confirmed). `ui_font()` = that family first, then the CSS list `-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, Helvetica, Arial, sans-serif` as fallbacks. No bundled fonts. Kill the instance.
+- [ ] **Step 1: Headless harness** (dev-only, committed). Pinned behaviour (see Global Constraints):
+  - `scripts/headless/run.sh <name> [--x11] [--plasma] <script.sh>`: `WS_OUT=${WS_OUT:-/tmp/ws-headless/<name>}`; runs `timeout -k 5 ${HEADLESS_TIMEOUT:-600} setsid dbus-run-session -- <inner>` with stdout/stderr to `$WS_OUT/session.log`. Inner: `kwin_wayland --virtual --no-lockscreen --socket=ws-<name> --width 1380 --height 920` (log `$WS_OUT/kwin.log`), wait until `$XDG_RUNTIME_DIR/ws-<name>` exists (≤ 10 s); `--plasma` → start `fake-plasma.py` and wait for its bus names; `--x11` → `Xwayland :<n> -fullscreen -geometry 1380x920` (first free `n` from 90) with `WAYLAND_DISPLAY=ws-<name>`, export `DISPLAY=:<n>`, otherwise `unset DISPLAY`; export `WAYLAND_DISPLAY=ws-<name> WS_OUT WS_SHOT=<abs path of shot.py>`; run `<script.sh>` (its output to `$WS_OUT/script.log`); on exit kill Xwayland, fake-plasma and kwin (TERM, then KILL after 2 s).
+  - `scripts/headless/shot.py <out.png>` (`/usr/bin/python3 -I`, host `dbus` + `PIL`): `org.kde.KWin /org/kde/KWin/ScreenShot2 org.kde.KWin.ScreenShot2.CaptureWorkspace({"native-resolution": True}, <pipe write fd>)`, read the pipe to EOF, decode raw by the reply's `format` (QImage enum: 4/5/6 → raw mode `"BGRX"`/`"BGRA"`/`"BGRA"`; 16/17/18 → `"RGBX"`/`"RGBA"`/`"RGBA"`) with `width`/`height`/`stride`, save PNG. The output is 1380×920 and equals the Xwayland root in `--x11` mode.
+  - `scripts/headless/fake-plasma.py`: owns `org.kde.plasmashell` with `/PlasmaShell` `org.kde.PlasmaShell.evaluateScript(s) -> s` (returns `"2"` for `print(desktops().length)`, `""` otherwise; appends each script to `$WS_OUT/plasma-scripts.log`), and `org.kde.StatusNotifierWatcher` at `/StatusNotifierWatcher` (`RegisterStatusNotifierItem(s)`, `RegisterStatusNotifierHost(s)`, properties `RegisteredStatusNotifierItems as`, `IsStatusNotifierHostRegistered b = true`, `ProtocolVersion i = 0`) so trays register on the private bus and Rust deps read "ready".
+  - `scripts/headless/mem.sh <pid>...`: prints per-pid and summed PSS + SwapPss in kB (`awk '/^(Pss|SwapPss):/{s+=$2} END{print s}' /proc/$p/smaps_rollup`).
+  - Check: `scripts/headless/run.sh selftest --x11 <script>` where the script starts `xmessage -center hello`, runs `shot.py $WS_OUT/a.png`, clicks the `okay` button with `xdotool`, and asserts xmessage exited. Expected: `a.png` is 1380×920 and shows the dialog; xmessage exits.
 
-- [ ] **Step 2: Write failing tests** in `ui::geometry`:
-  - `shell_padding`: 1380 → 38.64; 1080 → 30.24; 2000 → 40; 400 → 16.
-  - `grid_cols_auto_fill_minmax_200`: content 963 → 4 cols, `card_w == (963 - 3*16)/4`; 431 → 2 cols; 199 → 1 col (`cols = max(1, floor((W+16)/216))`).
-  - `row_height`: `row_h == 2 (borders) + card_inner_w*9/16 + 10 + 13.6*1.5 + 2 + 12*1.5 + 10` where `card_inner_w = card_w - 2`.
-  - `visible_rows_only_covers_viewport`: grid top at −1000 px, viewport 800, row_h 200, gap 16, 100 rows, overscan 1 → `3..9`; grid below viewport → empty range.
+- [ ] **Step 2: Pin the rendered font** (headless). Inside `run.sh font --x11`, launch an isolated v2.2.0: `HOME=$T ~/AppImages/wallpaper_shuffler.appimage --ozone-platform=x11 --remote-debugging-port=9333`. Use CDP (`chrome-devtools-cli` skill or `curl http://127.0.0.1:9333/json` + websocket) `CSS.getPlatformFontsForNode` on `h1`, `.titlebar-title`, `.button`. Record the family (fontconfig resolves `Segoe UI` → Adwaita Sans, `Helvetica/Arial` → Liberation Sans, `Inter/Roboto/sans-serif` → Noto Sans, so the spec's "Noto Sans" must be confirmed). `ui_font()` = that family first, then the CSS list `-apple-system, BlinkMacSystemFont, Inter, Segoe UI, Roboto, Helvetica, Arial, sans-serif` as fallbacks. No bundled fonts.
 
-- [ ] **Step 3: Run to fail; implement geometry; run to pass.** `nice -n 19 taskset -c 0-3 cargo test --lib ui::geometry`.
+- [ ] **Step 3: Write failing tests.**
+  - `window_exits_when_socket_closes`: `on_client_event(ClientEvent::Closed) == Exit(0)`; `Msg(Reject{..})` → `Exit(0)`; `Msg(Activate)` → `Activate`; `Msg(Snapshot{..})` → `Apply(_)`.
+  - `client_connect_round_trip`: a fake daemon thread on a temp socket reads `Attach{pid: std::process::id(), version: "3.0.0"}`, writes `Welcome` (2-item library, `memory: Some(m)`), then `Reply{1, None}`, then drops the stream; `CoreClient::connect` returns that snapshot and `Some(m)`; the receiver yields `Msg(Reply{1, None})` then `Closed` within 1 s.
+  - `connect_rejected_errors`: fake daemon answers `Reject{"window already open"}` → `connect` is `Err`.
+  - `ui::geometry`: `shell_padding`: 1380 → 38.64; 1080 → 30.24; 2000 → 40; 400 → 16. `grid_cols_auto_fill_minmax_200`: content 963 → 4 cols, `card_w == (963 - 3*16)/4`; 431 → 2 cols; 199 → 1 col (`cols = max(1, floor((W+16)/216))`). `row_height`: `row_h == 2 (borders) + card_inner_w*9/16 + 10 + 13.6*1.5 + 2 + 12*1.5 + 10` where `card_inner_w = card_w - 2`. `visible_rows_only_covers_viewport`: grid top at −1000 px, viewport 800, row_h 200, gap 16, 100 rows, overscan 1 → `3..9`; grid below viewport → empty range.
+  - `pill_states` (mapping below).
 
-- [ ] **Step 4: Icons.** `cp public/imgs/logo.png assets/logo.png`; square the 508×492 logo with transparent padding: `for s in 32 48 64 128 256 512; do magick assets/logo.png -background none -gravity center -extent 512x512 -resize ${s}x${s} assets/icons/icon_$s.png; done` (dev-machine only; ImageMagick is not a runtime dependency).
+- [ ] **Step 4: Run to fail; implement `window::client`, geometry and `pill`; run to pass.** `nice -n 19 taskset -c 0-3 cargo test --lib window:: ui::`.
 
-- [ ] **Step 5: Window + titlebar.** `open_main_window`: `WindowOptions { window_bounds: memory.bounds or Bounds::centered(None, size(px(1380.), px(920.)), cx) (Maximized if memory.maximized), titlebar: Some(TitlebarOptions { title: Some("Wallpaper Shuffler".into()), appears_transparent: true, traffic_light_position: None }), window_decorations: Some(WindowDecorations::Client), window_min_size: Some(size(px(1080.), px(760.))), app_id: Some("wallpaper-shuffler".into()), icon: <icon_128 as Arc<RgbaImage>> (X11 only), ..Default::default() }`. Root background `#000000` (the CSS body; Electron's `backgroundColor: #07111a` only shows before first paint). Resize bands and drag handling copied from `sai-rs/crates/app/src/titlebar.rs` (`draggable`: left mouse down → `start_window_move()`, double click → `zoom_window()`; no right-click menu; `resize_edges` 5 px).
+- [ ] **Step 5: Icons.** `cp public/imgs/logo.png assets/logo.png`; square the 508×492 logo with transparent padding: `for s in 32 48 64 128 256 512; do magick assets/logo.png -background none -gravity center -extent 512x512 -resize ${s}x${s} assets/icons/icon_$s.png; done` (dev-machine only; ImageMagick is not a runtime dependency).
+
+- [ ] **Step 6: Window process + titlebar.** `window::run`: `CoreClient::connect(socket_path(runtime_dir(), &Paths::from_env().config_dir))` (failure → stderr `wallpaper-shuffler: no running instance` and exit 1); then `gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(|cx| …)`: create `Entity<ClientModel>`, `open_main_window`, and a `cx.spawn` loop draining the receiver through `on_client_event`: `Apply` → `model.apply_msg`, `Activate` → `window.activate_window()`, `Exit` → `cx.quit()`. Close (titlebar ✕ or WM close via `on_window_should_close` → true): build `WindowMemory` (bounds from `window.window_bounds()`, maximized, search text, `scroll_handle.offset().y` — the last two filled in by Task 14), `model.detach(memory)`, then `cx.quit()`; the process exits and its GPU memory goes with it.
+  `open_main_window`: `WindowOptions { window_bounds: memory.bounds or Bounds::centered(None, size(px(1380.), px(920.)), cx) (Maximized if memory.maximized), titlebar: Some(TitlebarOptions { title: Some("Wallpaper Shuffler".into()), appears_transparent: true, traffic_light_position: None }), window_decorations: Some(WindowDecorations::Client), window_min_size: Some(size(px(1080.), px(760.))), app_id: Some("wallpaper-shuffler".into()), icon: <icon_128 as Arc<RgbaImage>> (X11 only), ..Default::default() }`. Root background `#000000` (the CSS body; Electron's `backgroundColor: #07111a` only shows before first paint). Resize bands and drag handling copied from `sai-rs/crates/app/src/titlebar.rs` (`draggable`: left mouse down → `start_window_move()`, double click → `zoom_window()`; no right-click menu; `resize_edges` 5 px).
   Titlebar values (`style.css:63-301`, `index.html:14-38`):
   - Bar: height 48 content + 1 px bottom border `BORDER`; padding `0 12 0 16`; background rgba(0,0,0,0.9) over black (= `#000000`). The CSS `backdrop-filter: blur(6px)` (the spec's "2 uses" are the prefixed and unprefixed lines of this one rule) blurs nothing: the bar sits outside the scrolling `.app-shell`, so only the black body is behind it. No blur work needed; note this in the PR.
   - Drag region = brand + meta (flex 1), min-height 48; pill and buttons excluded.
   - Brand (gap 8): mark 8×8 circle `TEXT_MAIN` with shadow `0 0 8px rgba(255,255,255,0.5)`; title `WALLPAPER SHUFFLER` via `tracked(.., 12px, 500, TEXT_MUTED, 0.05)`, ellipsis.
   - Meta (margin-left 16, gap 12): version `v3.0.0` via `tracked(.., 11.52px, 600, TEXT_MAIN at 0.9 opacity, 0.04)`; update pill (below).
   - Pill: min-height 24, padding `0 10`, border 1 `BORDER`, radius 999, bg rgba(255,255,255,0.04), text `TEXT_MUTED` 10.88px weight 600, max-width 220 ellipsis, pointer cursor. Hover: text `TEXT_MAIN`, border `BORDER_STRONG`, bg rgba(255,255,255,0.08) (also while disabled, as Chromium applies `:hover` to disabled buttons). `is-checking`: text `TEXT_MAIN`. `is-ready`: text `#fff`, bg rgba(67,56,202,0.9), border rgba(99,102,241,0.8). `is-error`: text `#fecaca`, bg rgba(127,29,29,0.55), border rgba(239,68,68,0.5). Tooltip = the `title` text (Task 12's tooltip).
-  - Pill state → (label, tooltip, class) mapping as `pub fn pill(u: &UpdaterView) -> (&str or String, String, PillClass)` (`renderer.js:273-315`, test `pill_states`): unsupported → `"Updates unavailable"`, `"Install a packaged build to check GitHub releases."`, disabled; downloaded → `"Restart to update"`, `"Restart and install the downloaded update"`, Ready; error → `"Update error"`, the error, Error; progress → `"{p}%"`, `"{p}% downloaded"` (p = round, clamp 0..100); status `"App is up to date."` → `"Up to date"`, `"You are already on the latest published release"`; `"Checking for updates..."` → `"Checking..."`, `"Checking for updates"`, Checking; `"Update available."` → `"Downloading..."`, `"Downloading update"`; else `"Check updates"`, `"Check GitHub releases published by build:github"`.
-  - `UpdaterView { is_supported: bool, status: String, error: Option<String>, progress_percent: Option<f64>, update_available: bool, update_downloaded: bool }` — defined here in `app::runtime` (replacing Task 10's placeholder).
-  - Fake update flow (`WALLPAPER_SHUFFLER_FAKE_UPDATES=1`, `main.js:116-173`): supported; on check: status `"Checking for updates..."`; +900 ms `"Update available."`; +1600/+2200/+2800 ms `"Downloading update..."` with 18/57/100 %; +3400 ms `"Update ready to install."` downloaded. Restart in fake mode → status `"Simulated restart complete."`, flags cleared. The automatic check runs 3000 ms after start when supported.
-  - Buttons (gap 4): 32×32, radius 6, `TEXT_MUTED`; hover bg `SURFACE_STRONG`, text `TEXT_MAIN`; close hover bg `DANGER`, text `#fff`. Icons in a 10×10 box drawn with `canvas` + `PathBuilder::stroke(px(1.))` in `currentColor`: minimize = horizontal line, full width, 1 px tall, bottom edge 2 px above the box bottom; maximize = 8×8 square outline inset 1 px (same glyph when maximized); close = two 12 px lines through the box centre at ±45°. Actions: `minimize_window()`, `zoom_window()`, close = `window.remove_window()` via Task 16's close path.
+  - Pill state → (label, tooltip, class) from `model.snap.updater` via `pill` (`renderer.js:273-315`, test `pill_states`): unsupported → `"Updates unavailable"`, `"Install a packaged build to check GitHub releases."`, disabled; downloaded → `"Restart to update"`, `"Restart and install the downloaded update"`, Ready; error → `"Update error"`, the error, Error; progress → `"{p}%"`, `"{p}% downloaded"` (p = round, clamp 0..100); status `"App is up to date."` → `"Up to date"`, `"You are already on the latest published release"`; `"Checking for updates..."` → `"Checking..."`, `"Checking for updates"`, Checking; `"Update available."` → `"Downloading..."`, `"Downloading update"`; else `"Check updates"`, `"Check GitHub releases published by build:github"`. Pill click: downloaded → `Command::RestartToUpdate`, else `Command::CheckUpdates`.
+  - `UpdaterView` is `ipc::proto::UpdaterView` (Task 10a). The fake update flow (`WALLPAPER_SHUFFLER_FAKE_UPDATES=1`, `main.js:116-173`) runs in the daemon (`daemon::updater::fake_view`, Task 10b): supported; on check: status `"Checking for updates..."`; +900 ms `"Update available."`; +1600/+2200/+2800 ms `"Downloading update..."` with 18/57/100 %; +3400 ms `"Update ready to install."` downloaded. Restart in fake mode → status `"Simulated restart complete."`, flags cleared. The automatic check runs 3000 ms after daemon start when supported.
+  - Buttons (gap 4): 32×32, radius 6, `TEXT_MUTED`; hover bg `SURFACE_STRONG`, text `TEXT_MAIN`; close hover bg `DANGER`, text `#fff`. Icons in a 10×10 box drawn with `canvas` + `PathBuilder::stroke(px(1.))` in `currentColor`: minimize = horizontal line, full width, 1 px tall, bottom edge 2 px above the box bottom; maximize = 8×8 square outline inset 1 px (same glyph when maximized); close = two 12 px lines through the box centre at ±45°. Actions: `minimize_window()`, `zoom_window()`, close = the close path above.
   - `.app-shell`: one vertical scroll container (`overflow_y_scroll`, `ScrollHandle`), padding `24px shell_padding_x(window_w)`; custom scrollbar 8 px wide, track transparent, thumb rgba(255,255,255,0.15) radius 4, hover 0.25; when content overflows the scrollbar takes 8 px of layout width (Chromium classic scrollbar). Default text: `ui_font()`, line-height 1.5, colour `TEXT_MAIN`.
 
-- [ ] **Step 6: Run.** `HOME=$T nice -n 19 taskset -c 0-3 cargo run` (window shows the titlebar and empty shell). Verify drag, double-click maximize, min size, resize edges, minimize/maximize/close on Wayland and on X11 (`WAYLAND_DISPLAY=`). Run `WALLPAPER_SHUFFLER_FAKE_UPDATES=1` and watch the pill walk through the states.
+- [ ] **Step 7: Headless run.** Script for `run.sh shell --plasma` (Wayland) and again with `--x11`: `HOME=$T WALLPAPER_SHUFFLER_FAKE_UPDATES=1 ./target/release/wallpaper-shuffler > $WS_OUT/daemon.log 2>&1 &` (daemon spawns the window); `shot.py` at +2 s, +3.3 s, +4.0 s, +5.3 s, +6.5 s. Expected (view the PNGs): titlebar and empty shell; pill walks `Check updates` → `Checking...` → `Downloading...` → `57%` → `Restart to update`. In `--x11`: `xdotool` click on the ✕ (window x 1380−12−16, y 24) → the window process exits, the daemon keeps running (`kill -0`), and a second `HOME=$T wallpaper-shuffler` spawns a new window. `kill -9` the daemon while a window is up → the window process exits within 1 s. Drag/maximize/resize/minimize need a WM and go to Task 20 Step 4.
 
-- [ ] **Step 7: Commit** `git commit -m "feat(ui): window shell, titlebar, update pill and page scrolling"`. Run cargo-trim.
+- [ ] **Step 8: Commit** `git commit -m "feat(window): --window process with CoreClient, window shell, titlebar and headless harness"`. Run cargo-trim.
 
 ---
 
@@ -523,6 +710,7 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
 **Files:** Create `src/ui/controls/{mod,button,switch,tooltip}.rs`, `src/ui/hero.rs`; modify `src/ui/main_view.rs`.
 
 **Interfaces:**
+- Consumes: `ClientModel::command`, `Command`.
 - Produces:
   - `pub enum ButtonKind { Primary, Secondary, Ghost, GhostBordered }`; `pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind, disabled: bool) -> Stateful<Div>`.
   - `pub fn switch(id: impl Into<ElementId>, checked: bool, on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static) -> impl IntoElement`.
@@ -542,9 +730,9 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
   - Switch (`input[type=checkbox]`): 36×20 outer, radius 20, bg `SURFACE_STRONG`, border 1 `BORDER_STRONG`; knob 14×14 circle at (3,3) from the outer edge, `TEXT_MUTED`. Checked: bg+border `ACCENT`, shadow `0 0 12px rgba(67,56,202,0.5)`, knob moved +16 px, colour `#000`. Animate knob position and colours over 200 ms `cubic-bezier(0.4,0,0.2,1)` with `with_animation` keyed on `checked`. Pointer cursor; clicking the whole `.toggle-row` label toggles it.
   - Hero: row, space-between, centre-aligned, gap 16; padding-bottom 32, margin-bottom 32, bottom border 1 `BORDER`. Eyebrow `DESKTOP WALLPAPER CONTROL CENTER` = `tracked(12px, 500, TEXT_MUTED, 0.05)`, margin-bottom 4. H1 `Wallpaper Shuffler` 32px weight 600 line-height 1.2, letter-spacing −0.02em (`tracked` with −0.02), `TEXT_MAIN`. Actions shell margin-top 8; actions gap 8: `Choose Folder` (Secondary), `Refresh Library` (Ghost), `Shuffle Now` (Primary; label `Shuffling...` while the shuffle is busy).
   - Status (between hero and layout): margin-bottom 24, padding `12px 16px`, radius 6, 14px; success/info: text `SUCCESS`, bg `SUCCESS_BG`, border 1 `SUCCESS`; error: `DANGER`/`DANGER_BG`/`DANGER`.
-  - Wiring (renderer `syncState` flows): Choose Folder → `AppModel::choose_folder` (ashpd `SelectedFiles::open_file().title("Choose Wallpaper Folder").directory(true).current_folder(&config.wallpaper_dir)?.send().await?.response()`; first URI → path; cancel → no message) then `"Wallpaper folder updated."`; Refresh → `"Library refreshed."`; Shuffle → `"Wallpaper shuffled."`; errors → their message (fallback `"Unexpected failure"`) as error status. Busy disables Choose Folder, Refresh, Shuffle, Previous, Next while any apply/refresh initiated from the window runs. On window open the view starts busy and calls `AppModel::refresh` (renderer `DOMContentLoaded` → `getAppState`).
+  - Wiring (renderer `syncState` flows; state comes from `ClientModel`, actions go out as `Command`s and resolve on the daemon's `Reply`): Choose Folder → portal **in the window process** (ashpd `SelectedFiles::open_file().title("Choose Wallpaper Folder").directory(true).current_folder(&snap.config.wallpaper_dir)?.send().await?.response()`; first URI → path; cancel → no message, no command) then `Command::SetWallpaperDir{path}` → `"Wallpaper folder updated."`; Refresh → `Command::Refresh` → `"Library refreshed."`; Shuffle → `Command::Shuffle` → `"Wallpaper shuffled."`; `Reply.error` → its message (fallback `"Unexpected failure"`) as error status. Busy disables Choose Folder, Refresh, Shuffle, Previous, Next while any command sent from this window is awaiting its reply. On window open the view starts busy and sends `Command::Refresh` (renderer `DOMContentLoaded` → `getAppState`); busy clears on its reply.
 
-- [ ] **Step 4: Run and eyeball** against the running v2.2.0 at 1380×920.
+- [ ] **Step 4: Compare headlessly.** In one `run.sh hero --x11 --plasma` session, run v2.2.0 (`HOME=$T1 … --ozone-platform=x11`) and capture `shot.py`, quit it, then run Rust (`HOME=$T2`, same 24-image fixtures) and capture. View both PNGs; hero and status (trigger with a `Refresh Library` click via `xdotool`) must match.
 
 - [ ] **Step 5: Commit** `git commit -m "feat(ui): buttons, switch, hero actions and status toast"`.
 
@@ -555,9 +743,10 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
 **Files:** Create `src/ui/controls/{slider,text_input,number_input,select}.rs`, `src/ui/sidebar.rs`; modify `src/ui/main_view.rs`.
 
 **Interfaces:**
+- Consumes: `ClientModel` (`snap.config`, `snap.next_run_at`, `snap.deps`, `snap.folder_total_size`, `current`, `library`), `Command::{Cycle, UpdateSettings}`, `SettingsPatchView`.
 - Produces:
-  - `ui::controls::text_input::TextInput` — copied from `sai-rs/crates/ui/src/text_input.rs` (keep single-line, IME, selection, clipboard, undo; drop multiline/max_lines; replace `sai_theme::Theme` with `ui::theme`: caret `TEXT_MAIN`, selection `ACCENT` at 0.4 alpha, placeholder colour from Task 15 Step 1 screenshot). Key bindings registered once at startup via its `key_bindings()`.
-  - `pub struct Slider { value: i64, min: i64, max: i64, dragging: bool }` entity emitting `SliderEvent::{Input(i64), Change(i64)}`.
+  - `ui::controls::text_input::TextInput` — copied from `sai-rs/crates/ui/src/text_input.rs` (keep single-line, IME, selection, clipboard, undo; drop multiline/max_lines; replace `sai_theme::Theme` with `ui::theme`: caret `TEXT_MAIN`, selection `ACCENT` at 0.4 alpha, placeholder colour from Task 15 Step 1 screenshot). Key bindings registered once at window-process startup via its `key_bindings()`.
+  - `pub struct Slider { value: i64, min: i64, max: i64, dragging: bool }` entity emitting `SliderEvent::{Input(i64), Change(i64)}`; `Slider::value_at(x: f32, track_x: f32, track_w: f32) -> i64`.
   - `pub struct NumberInput` (wraps `TextInput`) emitting `NumberEvent::{Input(i64), Change(i64)}`; `pub fn normalize_minutes_input(text: &str) -> i64` = `max(1, parseInt(text) || 1)`.
   - `pub struct Select<T: Copy + PartialEq + 'static> { options: Vec<(T, SharedString)>, value: T, open: bool }` emitting `SelectEvent::Change(T)`.
 
@@ -570,16 +759,16 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
 
 - [ ] **Step 3: Build the panels** (`index.html:59-146`, `style.css:480-760`; every panel `.surface` has margin-bottom 32; `.panel-heading` margin-bottom 16 with kicker `tracked(12px,500,TEXT_MUTED,0.05)` margin-bottom 4 and h2 16px weight 500 `TEXT_MAIN`):
   - Left column 300 px wide; columns gap 40.
-  - **Current** (`CURRENT` / `Active wallpaper`): preview min-height 180, radius 8, padding 16, bg `SURFACE_STRONG`, image `ObjectFit::Cover` centred from the item's thumbnail (generate on demand if missing; never decode the full original), overlay gradient `linear_gradient(0., linear_color_stop(rgba(0,0,0,0.9), 0.), linear_color_stop(rgba(0,0,0,0), 0.7))` over the whole box (none when empty). Text bottom-left, gap 2: name 15.2px weight 500 `#fff`; meta 12.8px rgba(255,255,255,0.7) = `"{format_bytes(size)} • {countdown_note}"`. Empty: `Nothing applied yet` / `Pick a folder and apply a wallpaper to get started.` Below (margin-top 12, gap 8, each flex 1): `Previous`, `Next` (GhostBordered) → `cycle(-1)` `"Moved to previous wallpaper."`, `cycle(1)` `"Moved to next wallpaper."`. Countdown: a 1 s repeating task owned by the view that only notifies while `auto_rotate_active` (dropped with the window).
-  - **Automation** (`AUTOMATION` / `Rotation rules`), rows margin-top 16:
+  - **Current** (`CURRENT` / `Active wallpaper`): preview min-height 180, radius 8, padding 16, bg `SURFACE_STRONG`, image `ObjectFit::Cover` centred from `current.thumb` (the daemon queues the current item's thumbnail first on attach, Task 10b; until `ThumbReady` arrives the box stays `SURFACE_STRONG`; never decode the full original), overlay gradient `linear_gradient(0., linear_color_stop(rgba(0,0,0,0.9), 0.), linear_color_stop(rgba(0,0,0,0), 0.7))` over the whole box (none when empty). Text bottom-left, gap 2: name 15.2px weight 500 `#fff`; meta 12.8px rgba(255,255,255,0.7) = `"{format_bytes(size)} • {countdown_note(snap.next_run_at, snap.next_run_at.is_some(), now)}"`. Empty: `Nothing applied yet` / `Pick a folder and apply a wallpaper to get started.` Below (margin-top 12, gap 8, each flex 1): `Previous`, `Next` (GhostBordered) → `Command::Cycle{direction:-1}` `"Moved to previous wallpaper."`, `Command::Cycle{direction:1}` `"Moved to next wallpaper."`. Countdown: a 1 s repeating task owned by the view that only notifies while `snap.next_run_at.is_some()` (dropped with the window).
+  - **Automation** (`AUTOMATION` / `Rotation rules`), rows margin-top 16; every change goes out as `Command::UpdateSettings{patch}` with only the changed field set:
     - Toggle rows (flex, space-between, centre, gap 16; title 14.4px weight 500 `TEXT_MAIN` margin-bottom 2; hint 12.8px `TEXT_FAINT` line-height 1.3): `Auto-rotate` / `Run rotation on the interval configured below.` → `"Auto-rotate enabled."`/`"Auto-rotate paused."`.
-    - Frequency field (grid gap 6): label row 12.8px `TEXT_MUTED` `Frequency` and value `format_minutes(v)` in `TEXT_MAIN`; slider (1–1440, step 1; box 20 px tall; track 4 px + 1 px border `BORDER` = 6 px, bg `SURFACE_STRONG`, radius 2; thumb 14 px circle `TEXT_MAIN`, top 6 px above the track's content box, shadow `0 1px 3px rgba(0,0,0,0.5)`, cursor grab/grabbing; arrows ±1, Home/End). Number input below (bg `#000`, border `BORDER`, radius 6, padding `8px 12px`, 14px, outer height 39, focus border `TEXT_MUTED`; accepts `0-9 + - . e E`; Up/Down ±1 clamped 1–1440; spinner on hover as in the Electron screenshot). Live sync (`syncFrequencyDisplays`): slider drag or typing sets slider, field text and value label to `normalize_minutes_input` (the field is rewritten on each keystroke, as v2.2.0 does); slider release, Enter or blur → `update_settings(interval)` → `"Rotation frequency updated."`.
+    - Frequency field (grid gap 6): label row 12.8px `TEXT_MUTED` `Frequency` and value `format_minutes(v)` in `TEXT_MAIN`; slider (1–1440, step 1; box 20 px tall; track 4 px + 1 px border `BORDER` = 6 px, bg `SURFACE_STRONG`, radius 2; thumb 14 px circle `TEXT_MAIN`, top 6 px above the track's content box, shadow `0 1px 3px rgba(0,0,0,0.5)`, cursor grab/grabbing; arrows ±1, Home/End). Number input below (bg `#000`, border `BORDER`, radius 6, padding `8px 12px`, 14px, outer height 39, focus border `TEXT_MUTED`; accepts `0-9 + - . e E`; Up/Down ±1 clamped 1–1440; spinner on hover as in the Electron screenshot). Live sync (`syncFrequencyDisplays`): slider drag or typing sets slider, field text and value label to `normalize_minutes_input` (the field is rewritten on each keystroke, as v2.2.0 does); slider release, Enter or blur → `UpdateSettings{interval_minutes}` → `"Rotation frequency updated."`. A pushed snapshot does not overwrite the field while it has focus or the slider is dragging.
     - Field grid (one column, gap 16): `Rotation mode` select `Smart shuffle`/`Sequential` → `"Rotation mode updated."`; `Library sorting` select `Name A to Z`/`Name Z to A`/`Newest first`/`Oldest first` → `"Library sort updated."`. Labels 13.6px `TEXT_MUTED` margin-bottom 4 (+ gap 6). Select box like the number input with padding-right 32 and a chevron (12×12, stroke `#a1a1aa` width 2, round caps/joins, polyline (3,5)(6,8)(9,5)) 12 px from the right; popup rendered with `deferred(anchored())` styled from the Electron popup screenshot (Task 15 Step 1).
     - `Avoid immediate repeats` / `Keep shuffle from landing on the same wallpaper twice in a row.` → `"Shuffle repeat guard updated."`.
     - `Start on login` / `Launch hidden in the tray at login and keep rotating.` → `"Start on login enabled."`/`"Start on login disabled."`.
-  - **Library** (`LIBRARY` / `Source folder`): folder path box 13.6px `TEXT_MUTED`, padding `10px 12px`, bg `SURFACE_STRONG`, border `BORDER`, radius 6, wraps anywhere (break-all; split the string into per-character break opportunities if GPUI's wrapper won't break inside a path). Stats grid 2 columns gap 8 margin-top 12; card padding 10, bg `SURFACE_STRONG`, border `BORDER`, radius 6, column gap 2: label `tracked(11.2px, 400, TEXT_FAINT, 0.05)` uppercase, value 16px weight 500 `TEXT_MAIN`, note 12.8px `TEXT_FAINT` line-height 1.3. Cards (`renderStats`): `Images` / count / `"1 wallpaper ready"` if 1 else `"Library items ready"`; `Size` / `format_bytes(total)` / `"Total source folder payload"`; `Interval` / `format_minutes` / `"Auto-rotate armed"` if the timer is armed else `"Manual until enabled"`; `Last Apply` / `format_timestamp(last_applied_at)` / current name or `"No wallpaper applied"`. Dependency note margin-top 12, 12.8px `TEXT_MUTED` (same colour ready or not) showing `deps.message`.
+  - **Library** (`LIBRARY` / `Source folder`): folder path box 13.6px `TEXT_MUTED`, padding `10px 12px`, bg `SURFACE_STRONG`, border `BORDER`, radius 6, wraps anywhere (break-all; split the string into per-character break opportunities if GPUI's wrapper won't break inside a path). Stats grid 2 columns gap 8 margin-top 12; card padding 10, bg `SURFACE_STRONG`, border `BORDER`, radius 6, column gap 2: label `tracked(11.2px, 400, TEXT_FAINT, 0.05)` uppercase, value 16px weight 500 `TEXT_MAIN`, note 12.8px `TEXT_FAINT` line-height 1.3. Cards (`renderStats`): `Images` / count / `"1 wallpaper ready"` if 1 else `"Library items ready"`; `Size` / `format_bytes(snap.folder_total_size)` / `"Total source folder payload"`; `Interval` / `format_minutes` / `"Auto-rotate armed"` if `snap.next_run_at.is_some()` else `"Manual until enabled"`; `Last Apply` / `format_timestamp(snap.config.last_applied_at)` / current name or `"No wallpaper applied"`. Dependency note margin-top 12, 12.8px `TEXT_MUTED` (same colour ready or not) showing `snap.deps.message`.
 
-- [ ] **Step 4: Run and compare** with v2.2.0 side by side at 1380×920.
+- [ ] **Step 4: Compare headlessly** with v2.2.0 at 1380×920 as in Task 12 Step 4 (both screenshots in one `run.sh sidebar --x11 --plasma` session; seed both HOMEs with the same applied wallpaper via `config.json` `lastAppliedPath` + `active-state.json`). View the pair.
 
 - [ ] **Step 5: Commit** `git commit -m "feat(ui): sidebar panels with slider, number input and select controls"`. Run cargo-trim.
 
@@ -587,10 +776,10 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
 
 ### Task 14: Gallery — search input, virtualised grid, LRU image cache, window memory
 
-**Files:** Create `src/ui/controls/search_input.rs`, `src/ui/{gallery,image_cache}.rs`; modify `src/ui/main_view.rs`, `src/app/window.rs`.
+**Files:** Create `src/ui/controls/search_input.rs`, `src/ui/{gallery,image_cache}.rs`; modify `src/ui/main_view.rs`, `src/window/mod.rs`.
 
 **Interfaces:**
-- Consumes: `TextInput`, `geometry::{grid_geometry, visible_rows}`, `library::filter`.
+- Consumes: `TextInput`, `geometry::{grid_geometry, visible_rows}`, `library::filter` (over `ClientModel::library`), `ClientModel::command`, `WindowMemory` (from `Welcome`).
 - Produces:
   - `pub struct LruImageCache { capacity: usize, .. }` implementing `gpui::ImageCache` (built like `RetainAllImageCache` with `ImageCacheItem::new` / `use_image`, plus an LRU order; evicted entries go to `cx.drop_image`). `pub const THUMB_CACHE_CAPACITY: usize = 48;`. The LRU bookkeeping is a pure `struct LruOrder { fn touch(&mut self, key: u64) -> Option<u64 /* evicted */> }`.
   - `pub struct SearchInput` (wraps `TextInput`, emits `Changed(String)`).
@@ -600,14 +789,14 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
 - [ ] **Step 2: Run to fail; implement; run to pass.**
 
 - [ ] **Step 3: Build** (`index.html:148-161`, `style.css:762-859`):
-  - Content column: flex column gap 24. Toolbar (`.surface`, so margin-bottom 32 too): space-between, items aligned to bottom, gap 16; left kicker `GALLERY` / h2 `Wallpaper library`; right search shell (column gap 6, min-width 240): `Filter` 12.8px `TEXT_MUTED`, input like the number input with placeholder `Search by filename`, clear (×) button while non-empty (Chromium `type=search`; match the screenshot). Filtering is live on every edit.
+  - Content column: flex column gap 24. Toolbar (`.surface`, so margin-bottom 32 too): space-between, items aligned to bottom, gap 16; left kicker `GALLERY` / h2 `Wallpaper library`; right search shell (column gap 6, min-width 240): `Filter` 12.8px `TEXT_MUTED`, input like the number input with placeholder `Search by filename`, clear (×) button while non-empty (Chromium `type=search`; match the screenshot). Filtering is live on every edit and local to the window process.
   - Grid: `grid_geometry(content_w)` columns, gap 16; only `visible_rows(..)` rows are built (overscan 1), placed absolutely inside a container of full height `rows*row_h + (rows-1)*16`; grid origin measured each frame with a zero-size `canvas` prepaint into a `Cell`.
-  - Card: bg `#000`, border 1 `BORDER`, radius 8, clip; thumb 16:9 `ObjectFit::Cover` bg `SURFACE_STRONG` (placeholder until the thumbnail exists; v2.2.0 showed the full original meanwhile, which costs a full decode per card); info padding 10, column gap 2, **text centred** (the card is a `<button>`, whose UA `text-align: center` is inherited — confirm on the screenshot): name 13.6px weight 500 `TEXT_MAIN` single line ellipsis; meta 12px `TEXT_MUTED` `"{format_bytes(size)} • {format_timestamp(modified_at)}"`. Hover: border `BORDER_STRONG`, lifted 2 px, shadow `0 4px 12px rgba(0,0,0,0.5)`. Active (current): border `ACCENT_LIGHT`, shadows `0 0 0 1px #6366f1` and `0 0 15px rgba(99,102,241,0.4)`; active+hover keeps the active border/shadow and still lifts. Click (ignored while busy) → `apply_path` → `"Wallpaper applied."`.
+  - Card: bg `#000`, border 1 `BORDER`, radius 8, clip; thumb 16:9 `ObjectFit::Cover` bg `SURFACE_STRONG` (placeholder until the thumbnail exists; v2.2.0 showed the full original meanwhile, which costs a full decode per card); info padding 10, column gap 2, **text centred** (the card is a `<button>`, whose UA `text-align: center` is inherited — confirm on the screenshot): name 13.6px weight 500 `TEXT_MAIN` single line ellipsis; meta 12px `TEXT_MUTED` `"{format_bytes(size)} • {format_timestamp(modified_at)}"`. Hover: border `BORDER_STRONG`, lifted 2 px, shadow `0 4px 12px rgba(0,0,0,0.5)`. Active (current): border `ACCENT_LIGHT`, shadows `0 0 0 1px #6366f1` and `0 0 15px rgba(99,102,241,0.4)`; active+hover keeps the active border/shadow and still lifts. Click (ignored while busy) → `Command::ApplyPath{path}` → `"Wallpaper applied."`.
   - Empty state: padding 40, centred, `TEXT_MUTED`, 14.4px, 1 px dashed `BORDER_STRONG` (`border_dashed()`), radius 8: `"No wallpapers match the current filter."` when the library is non-empty, else `"No image files found in this folder yet."`.
-  - Thumbnails: on window open and after each library refresh, `AppModel::queue_thumbnails` for items with `thumb == None`; the grid re-renders as they land.
-  - Window memory: on close, store bounds (`window.window_bounds()`), maximized, search text and `scroll_handle.offset().y` in `AppModel`; restore on the next open (search text and scroll after first layout).
+  - Thumbnails: generated by the daemon only while this window is attached (Task 10b queues them on attach and on each `library_rev` bump); each `ThumbReady` patches `ClientModel::library` and the grid re-renders.
+  - Window memory: the close path (Task 11 Step 6) fills `search` and `scroll_y` into the `Detach` memory; on start, `Welcome.memory` restores bounds/maximized at open and search text and scroll offset after the first layout.
 
-- [ ] **Step 4: Large library check.** Generate 1000 fixture images (a `#[test] #[ignore] fn make_fixtures()` writing 1920×540 gradient JPEGs to `$FIXTURES`), run with `HOME=$T`, scroll top to bottom; no stutter, PSS (window open) recorded for Task 20.
+- [ ] **Step 4: Large library check (headless).** Generate 1000 fixture images (a `#[test] #[ignore] fn make_fixtures()` writing 1920×540 gradient JPEGs to `$FIXTURES`), then in `run.sh big --x11 --plasma`: start the daemon with `HOME=$T` (wallpaperDir = `$FIXTURES`), wait until `$T/.cache/wallpaper-shuffler/thumbnails` holds 1000 files, scroll to the bottom with `xdotool click --repeat 400 --delay 20 5` over the grid, `shot.py` at top, middle and bottom. Expected: cards render with thumbnails at each point; `mem.sh <daemon> <window>` sum recorded for Task 20; close the window (✕) and re-show: search text and scroll position come back.
 
 - [ ] **Step 5: Commit** `git commit -m "feat(ui): gallery with search, virtualised grid and bounded image cache"`. Run cargo-trim.
 
@@ -617,24 +806,26 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
 
 **Files:** Create `docs/superpowers/notes/fidelity/<state>-{electron,rust}.png` (committed; the PR links them), modify `docs/superpowers/notes/2026-12-20-measurements.md` (add a "Fidelity differences" list).
 
-- [ ] **Step 1: Capture Electron references.** For each state run an isolated v2.2.0 (`HOME=$T ~/AppImages/wallpaper_shuffler.appimage`) at 1380×920 and capture the focused window with `spectacle -b -n -a -o <file>`: (1) empty library; (2) full library (24 fixture images, one applied); (3) search `sunset` matching some; (4) search matching none; (5) auto-rotate on with countdown; (6) dependency warning (`PATH` without `magick` — v2.2.0's copy; Rust shows its new copy, an expected difference); (7) update states with `WALLPAPER_SHUFFLER_FAKE_UPDATES=1` at +3.3 s (Checking...), +4.0 s (Downloading...), +5.3 s (57%), +6.5 s (Restart to update); (8) hover on a card, the primary button and the close button; (9) open `Library sorting` popup, focused number input with spinner, search field with clear button, a tooltip on the pill; (10) error status (apply a deleted file). Note the font, placeholder, popup and tooltip colours measured from (9) back into Tasks 12–14 if they were guessed.
+All captures happen inside `scripts/headless/run.sh fidelity --x11 --plasma` (rootful Xwayland, root = 1380×920, so each app's 1380×920 window fills the frame); `shot.py` captures; hover/click/typing via `xdotool`. Electron v2.2.0 runs there as `HOME=$T ~/AppImages/wallpaper_shuffler.appimage --ozone-platform=x11` (add `--remote-debugging-port=9333` where CDP helps, e.g. to read the pill text). One app at a time; quit each before starting the next. Never spectacle, never the owner's display.
 
-- [ ] **Step 2: Capture Rust** in the same states (same `$T` fixtures, Rust needs `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent` for (6) and `WALLPAPER_SHUFFLER_FAKE_UPDATES=1` for (7)).
+- [ ] **Step 1: Capture Electron references** for each state: (1) empty library; (2) full library (24 fixture images, one applied); (3) search `sunset` matching some; (4) search matching none; (5) auto-rotate on with countdown; (6) dependency warning (`PATH` without `magick` — v2.2.0's copy; Rust shows its new copy, an expected difference); (7) update states with `WALLPAPER_SHUFFLER_FAKE_UPDATES=1` at +3.3 s (Checking...), +4.0 s (Downloading...), +5.3 s (57%), +6.5 s (Restart to update); (8) hover on a card, the primary button and the close button; (9) open `Library sorting` popup, focused number input with spinner, search field with clear button, a tooltip on the pill; (10) error status (apply a deleted file). Note the font, placeholder, popup and tooltip colours measured from (9) back into Tasks 12–14 if they were guessed.
 
-- [ ] **Step 3: Compare.** `magick compare -metric AE -fuzz 2% electron.png rust.png diff.png` per pair plus visual inspection. Fix every difference that isn't expected (version text, dependency copy). Expected/known differences to list explicitly: version string; dependency copy; hover/colour transitions are instant (GPUI has no CSS transitions; the switch knob is animated) unless fixed; keyboard focus rings; tab focus order. **If any remaining difference is visible at a glance, stop and show the owner the side-by-side pair before deciding** (spec rule for blur, applied to any gap).
+- [ ] **Step 2: Capture Rust** in the same states with the same `$T` fixtures. Deps are "ready" through `fake-plasma.py` (`--plasma`); for (6) run that one capture in a session without `--plasma` (the Rust daemon then shows `NOT_READY_MESSAGE`); `WALLPAPER_SHUFFLER_FAKE_UPDATES=1` for (7) (timings count from daemon start). Also capture state (2) once in a Wayland session (no `--x11`) to confirm the Wayland backend renders the same.
+
+- [ ] **Step 3: Compare.** `magick compare -metric AE -fuzz 2% electron.png rust.png diff.png` per pair plus viewing both images. Fix every difference that isn't expected (version text, dependency copy). Expected/known differences to list explicitly: version string; dependency copy; hover/colour transitions are instant (GPUI has no CSS transitions; the switch knob is animated) unless fixed; keyboard focus rings; tab focus order. **If any remaining difference is visible at a glance, stop and show the owner the side-by-side pair before deciding** (spec rule for blur, applied to any gap).
 
 - [ ] **Step 4: Commit** `git commit -m "docs: fidelity screenshots Electron vs Rust"`.
 
 ---
 
-### Task 16: Tray, close-to-tray, quit, tray hint, `--hidden`, autostart reconcile, desktop entry
+### Task 16: Tray, close-to-tray, quit, tray hint, `--hidden`, autostart reconcile, desktop entry (daemon side)
 
-**Files:** Create `src/app/{tray,notify,desktop_entry}.rs`; modify `src/app/{runtime,window}.rs`, `src/main.rs`.
+**Files:** Create `src/daemon/{tray,notify,desktop_entry}.rs`; modify `src/daemon/{state,run}.rs`, `src/main.rs`.
 
 **Interfaces:**
-- Consumes: `AppModel`, `core::autostart`, `Paths`.
+- Consumes: `TrayCommand`, `TrayState`, `DaemonEvent`, `Effect::{RefreshTray, ReconcileAutostart, ShowTrayHint, Exit}` (Task 10b), `core::autostart`, `Paths`.
 - Produces:
-  - `pub enum TrayCommand { Show, ShuffleNow, ToggleRotation, SetAutostart(bool), Quit }`; `pub struct TrayState { pub auto_rotate: bool, pub autostart: bool }`; `pub fn menu_spec(s: &TrayState) -> Vec<MenuEntry>` where `pub enum MenuEntry { Item(&'static str, TrayCommand), Check(&'static str, bool, TrayCommand), Separator }`; `pub fn spawn_tray(tx: async_channel::Sender<TrayCommand>, s: TrayState) -> Option<ksni::blocking::Handle<Tray>>`; `pub fn refresh_tray(handle, s: TrayState)`.
+  - `pub enum MenuEntry { Item(&'static str, TrayCommand), Check(&'static str, bool, TrayCommand), Separator }`; `pub fn menu_spec(s: &TrayState) -> Vec<MenuEntry>`; `pub fn spawn_tray(tx: std::sync::mpsc::Sender<DaemonEvent>, s: TrayState) -> Option<ksni::blocking::Handle<Tray>>`; `pub fn refresh_tray(handle: &ksni::blocking::Handle<Tray>, s: TrayState)`.
   - `pub fn tray_hint_once(cfg: &mut Config, paths: &Paths) -> bool` (sets + persists the flag; true if a notification should show).
   - `pub fn running_from_appimage() -> Option<PathBuf>` (sai-rs `own_appimage` logic, name match on letters/digits containing `wallpapershuffler`).
   - `pub fn stable_icon(paths: &Paths) -> PathBuf` — writes embedded `assets/logo.png` to `~/.config/wallpaper-shuffler/icon.png` if missing or different.
@@ -643,54 +834,59 @@ pub fn after_rotation(core: &mut Core, result: Result<(), String>, now: i64) -> 
   - `menu_order_matches_v2`: `menu_spec(&TrayState{auto_rotate: true, autostart: true})` labels/kinds == `[Item("Show Wallpaper Shuffler"), Item("Shuffle now"), Item("Pause rotation"), Separator, Check("Start on login", true), Separator, Item("Quit")]`; with `auto_rotate: false` the third is `"Resume rotation"`; the check entry's command is `SetAutostart(!checked)`.
   - `tray_hint_only_once`: first call true and file has `"hasShownTrayHint": true`; second call false.
   - `own_appimage_detection`: copy sai-rs's `inherited_appimage_is_not_ours` test adapted to `wallpaper_shuffler.appimage` / `Wallpaper-Shuffler-3.0.0-linux-x86_64.AppImage` (ours) vs `sairs.appimage` (not ours).
+  - In `daemon::state` (FakeDesktop fixture): `tray_toggle_rotation_flips_and_rearms` (`Tray(ToggleRotation)` with auto_rotate on → config off and persisted, `next_run_at == None`, `RefreshTray(TrayState{auto_rotate: false, ..})`; again → `Some(now + interval_ms)`, `main.js:885-891`); `tray_shuffle_ignored_while_applying`; `tray_set_autostart_reconciles` (→ `ReconcileAutostart(false)` + `RefreshTray`); `no_tray_close_exits_daemon` (`has_tray: false`, attached window `Detach` + `ConnClosed` → `Exit`); `tray_quit_exits` (`Tray(Quit)` → `Exit`; the window process then sees EOF and exits, covered by `window_exits_when_socket_closes`).
 
-- [ ] **Step 2: Run to fail; implement; run to pass.**
+- [ ] **Step 2: Run to fail; implement; run to pass.** `nice -n 19 taskset -c 0-3 cargo test --lib daemon::`.
 
 - [ ] **Step 3: Implement the wiring.**
-  - ksni `Tray`: `id() = "wallpaper-shuffler"`, `title() = "Wallpaper Shuffler"`, `tool_tip()` title `Wallpaper Shuffler`, `icon_pixmap()` = ARGB32 of `icon_{32,64,128}` (vc-overlay conversion), `activate()` → `Show`; spawned with `.assume_sni_available(true)` so a tray that starts before Plasma's watcher still registers. Commands drained on the GPUI thread:
-    - Show → `open_main_window` if none, else `activate_window()`.
-    - ShuffleNow → ignored while applying; `shuffle`, `arm_timer(force)`, errors → `last_error`; notify + refresh tray.
-    - ToggleRotation → flip `auto_rotate`, persist, `arm_timer(force_full = new value)`, notify, refresh tray (`main.js:885-891`).
-    - SetAutostart(v) → config, reconcile entry, persist, notify, refresh tray.
-    - Quit → `cx.quit()`.
-  - Tray refresh after: timer fire, tray shuffle, toggle, autostart change, any `update_settings`.
-  - If the tray failed to spawn, closing the window quits (`main.js:835-837`).
-  - Close (titlebar ✕ or WM close via `on_window_should_close` → true): save `WindowMemory`, drop the window, `malloc_trim(0)`, and if `tray_hint_once` → notify-rust `Notification::new().appname("Wallpaper Shuffler").summary("Wallpaper Shuffler").body("Still running in the tray. Right-click the tray icon to quit.").icon(<stable icon path>)` shown on a background thread, errors ignored.
-  - `--hidden` → no window at start; unknown arguments (`--no-sandbox`, `%U`, anything) ignored; `DESKTOPINTEGRATION` ignored.
-  - Autostart reconcile at boot and on toggle, only when `running_from_appimage()` is `Some` (v2.2.0 skipped unpackaged runs): `reconcile(config.autostart, paths.autostart_path, exec = $APPIMAGE path, icon = stable_icon())`; errors → `last_error`.
-  - Desktop entry for the Wayland window icon (app id `wallpaper-shuffler`): adapted from `sai-rs/crates/app/src/desktop_entry.rs` — only when running from an AppImage, write `~/.local/share/applications/wallpaper-shuffler.desktop` with `NoDisplay=true` (no duplicate menu entry next to Gear Lever's), `Exec=<appimage>`, `Icon=wallpaper-shuffler`, `StartupWMClass=wallpaper-shuffler`, marker `X-WallpaperShuffler-Installed-By=wallpaper-shuffler`, plus hicolor icons 48–512.
+  - ksni `Tray`: `id() = "wallpaper-shuffler"`, `title() = "Wallpaper Shuffler"`, `tool_tip()` title `Wallpaper Shuffler`, `icon_pixmap()` = ARGB32 of `icon_{32,64,128}` (vc-overlay conversion), `activate()` → `Show`; spawned with `.assume_sni_available(true)` so a tray that starts before Plasma's watcher still registers. Menu callbacks `tx.send(DaemonEvent::Tray(cmd))`. `WALLPAPER_SHUFFLER_NO_TRAY=1` skips spawning (for real-session smoke runs only; behaves as "tray failed").
+  - `DaemonState` tray handling: Show → same as `Client Show` (spawn or `Activate`); ShuffleNow → ignored while applying, else `shuffle_job` → `RunApply` (origin `Tray`), errors → `last_error`; ToggleRotation → flip `auto_rotate`, persist, `arm_timer(now, force_full = new value)`; SetAutostart(v) → config, `ReconcileAutostart`, persist; Quit → `Exit`. `RefreshTray` after: timer fire, tray shuffle, toggle, autostart change, any settings command.
+  - `opts.has_tray` = `spawn_tray(..).is_some()`; without a tray, closing the window exits the daemon (`main.js:835-837`).
+  - `ShowTrayHint` → if `tray_hint_once` → notify-rust `Notification::new().appname("Wallpaper Shuffler").summary("Wallpaper Shuffler").body("Still running in the tray. Right-click the tray icon to quit.").icon(<stable icon path>)` on a background thread, errors ignored.
+  - `ReconcileAutostart(on)` (at boot from `DaemonState::new` and on toggle), only when `running_from_appimage()` is `Some` (v2.2.0 skipped unpackaged runs): `reconcile(on, paths.autostart_path, exec = $APPIMAGE path, icon = stable_icon())`; errors → `last_error`.
+  - Desktop entry for the Wayland window icon (app id `wallpaper-shuffler`), written by the daemon at boot: adapted from `sai-rs/crates/app/src/desktop_entry.rs` — only when running from an AppImage, write `~/.local/share/applications/wallpaper-shuffler.desktop` with `NoDisplay=true` (no duplicate menu entry next to Gear Lever's), `Exec=<appimage>`, `Icon=wallpaper-shuffler`, `StartupWMClass=wallpaper-shuffler`, marker `X-WallpaperShuffler-Installed-By=wallpaper-shuffler`, plus hicolor icons 48–512.
 
-- [ ] **Step 4: Verify.** With `HOME=$T` and a debug build: tray icon shows; left click opens the window; menu order matches; Pause/Resume label flips and the UI switch follows; close → notification once, process stays, PSS ≈ Task 1 (a); window reopens with the same size, search and scroll; Quit exits. Compare menus structurally with v2.2.0: `busctl --user tree` to find each app's dbusmenu object, then `busctl --user call <name> <path> com.canonical.dbusmenu GetLayout iias 0 -1 0` for both; labels, separators and `toggle-type`/`toggle-state` must match.
+- [ ] **Step 4: Verify headlessly** in `run.sh tray --x11 --plasma` with `HOME=$T` and a release build; the script also runs `dbus-monitor --session "interface='org.freedesktop.Notifications'" > $WS_OUT/notify.log &`:
+  - The SNI item is registered with the fake watcher (`busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems`); `GetLayout` on its dbusmenu (`busctl --user call <name> /MenuBar com.canonical.dbusmenu GetLayout iias 0 -1 0`) shows the pinned order, separators and `toggle-type`/`toggle-state`.
+  - `busctl --user call <name> /StatusNotifierItem org.kde.StatusNotifierItem Activate ii 0 0` → a window process appears; a second Activate → no second window process (one `--window` pid).
+  - Click ✕ with `xdotool` → window process exits, daemon stays; `notify.log` has exactly one `Notify` call with the hint body; repeat → still one. Daemon alone: `mem.sh` ≤ 30 MB and `grep -c libvulkan /proc/<daemon>/maps` = 0. Re-Activate → window comes back with the same size, search and scroll.
+  - dbusmenu `Event` on `Pause rotation` (`busctl --user call <name> /MenuBar com.canonical.dbusmenu Event isvu <id> clicked s "" 0`) → label flips to `Resume rotation` and the open window's Auto-rotate switch follows (screenshot).
+  - dbusmenu `Event` on `Quit` → daemon and window process both exit.
+  - Compare structurally with v2.2.0 in the same kind of session (`HOME=$T2 … --ozone-platform=x11`; it registers with the same fake watcher): `GetLayout` labels, separators and toggle properties must match.
 
-- [ ] **Step 5: Commit** `git commit -m "feat(app): ksni tray, close-to-tray, one-time tray hint and autostart"`. Run cargo-trim.
+- [ ] **Step 5: Commit** `git commit -m "feat(daemon): ksni tray, close-to-tray, one-time tray hint and autostart"`. Run cargo-trim.
 
 ---
 
-### Task 17: Single instance, updater, AppImage install handoff
+### Task 17: Updater and AppImage install handoff
 
-**Files:** Create `src/app/instance.rs`, `src/update/mod.rs`; modify `src/main.rs`, `src/app/runtime.rs`, `src/ui/titlebar.rs`.
+Single instance already exists (Task 10a `acquire`, Task 10b `main.rs`); this task adds the real updater and the install handoff.
+
+**Files:** Create `src/update/mod.rs`; modify `src/daemon/{updater,state,run}.rs`, `src/main.rs`, `src/ui/main_view.rs`.
 
 **Interfaces:**
+- Consumes: `UpdaterEvent`, `UpdaterView`, `Effect::{StartUpdateCheck, InstallUpdate}`, `running_from_appimage` (Task 16).
 - Produces:
-  - `pub fn socket_path(runtime_dir: &Path, config_dir: &Path) -> PathBuf` = `runtime_dir/wallpaper-shuffler-<first 12 hex of sha1(config_dir)>.sock` (one instance per HOME, like Electron's per-userData lock; isolated test HOMEs don't collide with the owner's app). `pub enum Instance { Primary(UnixListener), Forwarded }`, `pub fn acquire(path: &Path) -> io::Result<Instance>` (connect succeeds → write `show\n` → `Forwarded`; else remove stale file, bind → `Primary`).
   - `pub fn exit_after_appimage_install(env: impl Fn(&str) -> Option<String>) -> bool` — true when `APPIMAGE_EXIT_AFTER_INSTALL` is set and non-empty.
-  - `update` module: copy `sai-rs/crates/github/src/update.rs` (+ `install_tls`, `agent`, `err` from its `lib.rs`), Linux AppImage path only. `REPO = "darkharasho/wallpaper-shuffler"`, `UA = "wallpaper-shuffler"`, asset suffix `-x86_64.AppImage`. Overrides for testing: `WALLPAPER_SHUFFLER_UPDATE_REPO`, `WALLPAPER_SHUFFLER_UPDATE_FROM`. `download` gains `progress: &mut dyn FnMut(u64 /*done*/, Option<u64> /*total from Content-Length*/)`. Work dir `~/.cache/wallpaper-shuffler-updates/<uuid-like random hex>` (0700). `pub fn check(current: &str) -> io::Result<Option<Release>>`, `pub fn install(release: &Release, progress: …) -> io::Result<PathBuf>`.
+  - `update` module: copy `sai-rs/crates/github/src/update.rs` (+ `install_tls`, `agent`, `err` from its `lib.rs`), Linux AppImage path only. `REPO = "darkharasho/wallpaper-shuffler"`, `UA = "wallpaper-shuffler"`, asset suffix `-x86_64.AppImage`. Overrides for testing: `WALLPAPER_SHUFFLER_UPDATE_REPO`, `WALLPAPER_SHUFFLER_UPDATE_FROM`. `download` gains `progress: &mut dyn FnMut(u64 /*done*/, Option<u64> /*total from Content-Length*/)`. Work dir `~/.cache/wallpaper-shuffler-updates/<uuid-like random hex>` (0700). `pub fn check(current: &str) -> io::Result<Option<Release>>`, `pub fn install(release: &Release, progress: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<PathBuf>`.
+  - `daemon::updater::apply_updater_event(view: &mut UpdaterView, ev: &UpdaterEvent)` (declared in Task 10b).
 
 - [ ] **Step 1: Write failing tests.**
-  - `socket_path_per_home`: two different config dirs → different paths, same dir → same path, file name starts `wallpaper-shuffler-` and ends `.sock`.
-  - `second_instance_forwards_show`: `acquire` twice in a temp runtime dir → `Primary` then `Forwarded`, and the listener reads `show\n`; a stale socket file with no listener → `Primary`.
   - `exit_after_install_env`: unset → false; `""` → false; `"true"` → true.
+  - `updater_events_map_to_view`: `Checking` → status `"Checking for updates..."`, error cleared; `UpToDate` → `"App is up to date."`; `Found` → `"Update available."`, `update_available`; `Progress(57.3)` → `"Downloading update..."`, `progress_percent == Some(57.3)`; `Downloaded(p)` → `"Update ready to install."`, `update_downloaded`, `progress_percent == None`; `Error("x")` → status `"Error: x"`, `error == Some("x")`.
+  - `restart_command_installs_downloaded`: daemon state with a downloaded path → `Command::RestartToUpdate` → effects contain `InstallUpdate(path)` and the reply; without one → no `InstallUpdate`.
   - Copy sai-rs's `versions_compare`, `sums_parse`, `picks_platform_asset` (asset `Wallpaper-Shuffler-3.0.1-linux-x86_64.AppImage` + `SHA256SUMS`), `download_streams_and_hashes` (plus progress reaches total).
 
-- [ ] **Step 2: Run to fail; implement; run to pass.** `nice -n 19 taskset -c 0-3 cargo test --lib app::instance update`.
+- [ ] **Step 2: Run to fail; implement; run to pass.** `nice -n 19 taskset -c 0-3 cargo test --lib update daemon::updater daemon::state`.
 
 - [ ] **Step 3: Wire it.**
-  - `main.rs` order: if `exit_after_appimage_install` → `exit(0)` before anything else (electron-updater's quit-time install runs the new AppImage synchronously with `APPIMAGE_SILENT_INSTALL=true APPIMAGE_EXIT_AFTER_INSTALL=true` and waits for it; electron-builder's AppRun exits on that variable, ours must too, or the old Electron process hangs until 3.0.0 quits). Then `acquire` → `Forwarded` exits 0. The `Primary` listener runs on a thread and forwards `Show` into the tray command channel.
-  - Updater (`main.js:972-1090` semantics): supported iff `running_from_appimage()` is `Some` (or fake mode). 3000 ms after start, and on pill click when not downloaded: status `"Checking for updates..."`; none → `"App is up to date."`; found → `"Update available."` then download automatically with `"Downloading update..."` + percent; installed → `"Update ready to install."`, downloaded; any error → status `"Error: {msg}"`, `error = msg`, and the window shows `msg` as an error status. Pill click when downloaded → spawn the new AppImage (`Command::new(path)` detached, no args) and `cx.quit()`. Since the file is swapped on download, quitting from the tray also lands on the new version next start (v2.2.0's install-on-quit).
+  - `main.rs` order: if `exit_after_appimage_install` → `exit(0)` before anything else, including `--window` handling (electron-updater's quit-time install runs the new AppImage synchronously with `APPIMAGE_SILENT_INSTALL=true APPIMAGE_EXIT_AFTER_INSTALL=true` and waits for it; electron-builder's AppRun exits on that variable, ours must too, or the old Electron process hangs until 3.0.0 quits). Then `--window` → window; else `acquire` → `Forwarded` exits 0; `Primary` → daemon with `updates_supported = running_from_appimage().is_some() || fake`.
+  - Updater worker (`main.js:972-1090` semantics), a thread started by `StartUpdateCheck`: emits `Checking`; `check` → none → `UpToDate`; found → `Found`, then download automatically emitting `Progress(pct)` only when the rounded percent changes, then `Downloaded(path)`; any error → `Error(msg)`. Runs 3000 ms after daemon start and on `CheckUpdates` when not downloaded. `InstallUpdate(path)` → spawn the new AppImage (`Command::new(path)` detached, no args), then `Exit` (the window process sees EOF and exits; the new daemon starts with a window since it isn't `--hidden`). Since the file is swapped on download, quitting from the tray also lands on the new version next start (v2.2.0's install-on-quit).
+  - Window side: when `snap.updater.error` changes to `Some(msg)`, show `msg` as an error status (renderer's update-status handler).
 
-- [ ] **Step 4: Verify** second launch (`cargo run` twice) focuses/opens the first instance's window and exits; `APPIMAGE_EXIT_AFTER_INSTALL=true cargo run` exits 0 immediately.
+- [ ] **Step 4: Verify headlessly** in `run.sh instance --x11 --plasma`: daemon `HOME=$T` running with its window open; a second `HOME=$T wallpaper-shuffler` exits 0 and the existing window is activated (no second `--window` pid); close the window, run the second launch again → a window appears. `APPIMAGE_EXIT_AFTER_INSTALL=true ./target/release/wallpaper-shuffler` exits 0 immediately (no window, no socket).
 
-- [ ] **Step 5: Commit** `git commit -m "feat(app): single instance, GitHub self-update and AppImage install handoff"`. Run cargo-trim.
+- [ ] **Step 5: Commit** `git commit -m "feat(update): GitHub self-update in the daemon and AppImage install handoff"`. Run cargo-trim.
 
 ---
 
@@ -710,10 +906,10 @@ assert_eq!(latest_linux_yml("3.0.0", "Wallpaper-Shuffler-3.0.0-linux-x86_64.AppI
 
 - [ ] **Step 2: Run to fail; implement; run to pass.**
 
-- [ ] **Step 3: Packaging.** `AppRun`: `#!/bin/sh` `HERE="$(dirname "$(readlink -f "$0")")"` `exec "$HERE/usr/bin/wallpaper-shuffler" "$@"`. Desktop file: `Type=Application`, `Name=Wallpaper Shuffler`, `Comment=Desktop wallpaper management app with built-in rotation controls for KDE Plasma`, `Exec=wallpaper-shuffler %U`, `Icon=wallpaper-shuffler`, `Terminal=false`, `Categories=Utility;`, `StartupWMClass=wallpaper-shuffler`. `scripts/build-appimage.sh <version>`: release build, AppDir layout and pinned appimagetool/runtime with SHA-256 checks exactly as sai-rs `release.yml` "Package tarball and AppImage" (binary at `usr/bin/wallpaper-shuffler`, icons 48–512 into hicolor, `desktop-file-validate`), output `dist/Wallpaper-Shuffler-$VERSION-linux-x86_64.AppImage`; then `SHA256SUMS` (`sha256sum -- *` in `dist/`, after generating `latest-linux.yml` with `cargo run --release --bin gen-latest-yml`).
+- [ ] **Step 3: Packaging.** `AppRun`: `#!/bin/sh` `HERE="$(dirname "$(readlink -f "$0")")"` `exec "$HERE/usr/bin/wallpaper-shuffler" "$@"` (one binary; the daemon spawns `current_exe() --window`, which resolves inside the live AppImage mount). Desktop file: `Type=Application`, `Name=Wallpaper Shuffler`, `Comment=Desktop wallpaper management app with built-in rotation controls for KDE Plasma`, `Exec=wallpaper-shuffler %U`, `Icon=wallpaper-shuffler`, `Terminal=false`, `Categories=Utility;`, `StartupWMClass=wallpaper-shuffler`. `scripts/build-appimage.sh <version>`: release build, AppDir layout and pinned appimagetool/runtime with SHA-256 checks exactly as sai-rs `release.yml` "Package tarball and AppImage" (binary at `usr/bin/wallpaper-shuffler`, icons 48–512 into hicolor, `desktop-file-validate`), output `dist/Wallpaper-Shuffler-$VERSION-linux-x86_64.AppImage`; then `SHA256SUMS` (`sha256sum -- *` in `dist/`, after generating `latest-linux.yml` with `cargo run --release --bin gen-latest-yml`).
 - `release.yml`: on `push: tags: ["v*"]` + `workflow_dispatch`; `permissions: contents: read`; actions pinned to the same commits as sai-rs; jobs: `version` (tag must equal `[package] version` in Cargo.toml), `linux` on ubuntu-22.04 (apt: the `ci.yml` list plus `libfuse2 desktop-file-utils`), `rustup toolchain install --profile minimal`, `Swatinem/rust-cache`, `scripts/build-appimage.sh "$VERSION"`, upload artifact; `publish` (tag only, `contents: write`): download, `gh release create "$TAG" --draft --title "Wallpaper Shuffler $TAG" --notes-file <generated notes>` if absent, `gh release upload … --clobber`, `gh release edit "$TAG" --draft=false --latest`. Release notes are written by the workflow from a fixed template (no `--generate-notes` author lists); grep them for the owner's name before un-drafting.
 
-- [ ] **Step 4: Local package.** `nice -n 19 taskset -c 0-3 scripts/build-appimage.sh 3.0.0` → AppImage runs (`HOME=$T dist/Wallpaper-Shuffler-3.0.0-linux-x86_64.AppImage`), `--hidden` works, `sha256sum -c dist/SHA256SUMS` OK, YAML matches the AppImage.
+- [ ] **Step 4: Local package.** `nice -n 19 taskset -c 0-3 scripts/build-appimage.sh 3.0.0`; `sha256sum -c dist/SHA256SUMS` OK; YAML matches the AppImage. In `run.sh appimage --x11 --plasma`: `HOME=$T dist/Wallpaper-Shuffler-3.0.0-linux-x86_64.AppImage --hidden` starts a daemon with no window process; SNI `Activate` spawns the window from inside the mount (screenshot shows the UI); close → daemon stays.
 
 - [ ] **Step 5: Commit** `git commit -m "build: AppImage packaging, latest-linux.yml bridge and release workflow"`.
 
@@ -721,7 +917,7 @@ assert_eq!(latest_linux_yml("3.0.0", "Wallpaper-Shuffler-3.0.0-linux-x86_64.AppI
 
 ### Task 19: Bridge test on a throwaway repo (before any real tag)
 
-Publishing 3.0.0 on the real repo updates the owner's own install immediately, so prove both update paths first.
+Publishing 3.0.0 on the real repo updates the owner's own install immediately, so prove both update paths first. Every app run here (v2.2.0 and the Rust builds it updates into) happens inside `scripts/headless/run.sh bridge --x11 --plasma`; the processes electron-updater starts inherit the private session.
 
 - [ ] **Step 1: Throwaway repo.** `gh repo create darkharasho/wallpaper-shuffler-bridge-test --public` (public: electron-updater's GitHub provider reads the releases Atom feed without a token).
 
@@ -729,11 +925,11 @@ Publishing 3.0.0 on the real repo updates the owner's own install immediately, s
 
 - [ ] **Step 3: Publish 3.0.0 there.** Build with `scripts/build-appimage.sh 3.0.0`; `gh release create v3.0.0 -R darkharasho/wallpaper-shuffler-bridge-test dist/* --title "Wallpaper Shuffler v3.0.0" --notes "Bridge test"`.
 
-- [ ] **Step 4: Path 1 — "Restart to update".** `T=$(mktemp -d)`, seed `$T/.config/wallpaper-shuffler/config.json` with a copy of the owner's config (wallpaperDir pointing at a fixtures folder, `autoRotate: false`) and an autostart entry. Run `HOME=$T /tmp/ws-bridge/wallpaper_shuffler.appimage --remote-debugging-port=9333`. Wait for the pill to read `Restart to update` (poll via CDP `document.getElementById('update-pill').textContent`), click it via CDP. Expected: Electron exits; `/tmp/ws-bridge/wallpaper_shuffler.appimage` is now the Rust build (`sha256sum` matches); a Rust process is running with `HOME=$T`; `$T` config unchanged except `hasShownTrayHint`/unknown-key handling; `$T/.config/autostart/wallpaper-shuffler.desktop` still `Exec=/tmp/ws-bridge/wallpaper_shuffler.appimage --hidden`.
+- [ ] **Step 4: Path 1 — "Restart to update".** `T=$(mktemp -d)`, seed `$T/.config/wallpaper-shuffler/config.json` with a copy of the owner's config (wallpaperDir pointing at a fixtures folder, `autoRotate: false`) and an autostart entry. In the headless session run `HOME=$T /tmp/ws-bridge/wallpaper_shuffler.appimage --ozone-platform=x11 --remote-debugging-port=9333`. Wait for the pill to read `Restart to update` (poll via CDP `document.getElementById('update-pill').textContent`), click it via CDP. Expected: Electron exits; `/tmp/ws-bridge/wallpaper_shuffler.appimage` is now the Rust build (`sha256sum` matches); a Rust daemon and its window process are running with `HOME=$T` (screenshot shows the Rust UI); `$T` config unchanged except `hasShownTrayHint`/unknown-key handling; `$T/.config/autostart/wallpaper-shuffler.desktop` still `Exec=/tmp/ws-bridge/wallpaper_shuffler.appimage --hidden`.
 
-- [ ] **Step 5: Path 2 — install on quit.** Restore the 2.2.0 file, run again, wait for `Restart to update`, then quit from its tray (Quit). Expected: the Electron process exits within a few seconds (our binary honoured `APPIMAGE_EXIT_AFTER_INSTALL`), the file is the Rust build, and starting it opens 3.0.0. If Quit can't be clicked without a person, ask the owner to click it.
+- [ ] **Step 5: Path 2 — install on quit.** Restore the 2.2.0 file, run again, wait for `Restart to update`, then quit from its tray via the private bus: find its SNI through the fake watcher and send dbusmenu `Event <Quit id> clicked` (Task 16 Step 4 commands). Expected: the Electron process exits within a few seconds (our binary honoured `APPIMAGE_EXIT_AFTER_INSTALL`), the file is the Rust build, and starting it opens 3.0.0.
 
-- [ ] **Step 6: Rust → Rust.** Bump nothing in the repo; build a `3.0.1` AppImage from the same commit with `scripts/build-appimage.sh 3.0.1` (temporarily set the package version in a scratch worktree), publish it as `v3.0.1` on the test repo, run 3.0.0 with `WALLPAPER_SHUFFLER_UPDATE_REPO=darkharasho/wallpaper-shuffler-bridge-test`; pill goes `Checking...` → percent → `Restart to update`; click → 3.0.1 starts.
+- [ ] **Step 6: Rust → Rust.** Bump nothing in the repo; build a `3.0.1` AppImage from the same commit with `scripts/build-appimage.sh 3.0.1` (temporarily set the package version in a scratch worktree), publish it as `v3.0.1` on the test repo, run 3.0.0 with `WALLPAPER_SHUFFLER_UPDATE_REPO=darkharasho/wallpaper-shuffler-bridge-test`; screenshots show the pill go `Checking...` → percent → `Restart to update`; click it with `xdotool` → the old daemon exits, 3.0.1's daemon and window start (the new window's titlebar reads `v3.0.1` in a screenshot).
 
 - [ ] **Step 7: Clean up.** `gh repo delete darkharasho/wallpaper-shuffler-bridge-test --yes`; `git worktree remove /tmp/ws-220`; `rm -rf /tmp/ws-bridge "$T"`. Record results (pass/fail per path) in `docs/superpowers/notes/2026-12-20-measurements.md`; commit `git commit -m "docs: record Electron-to-Rust update bridge test"`.
 
@@ -745,12 +941,12 @@ Publishing 3.0.0 on the real repo updates the owner's own install immediately, s
 
 - [ ] **Step 1: Remove** with `git rm -r` the files above (`git ls-files` first; only remove tracked files; leave untracked `dist_out/`, `graphify-out/`, `.env`). Run `nice -n 19 taskset -c 0-3 cargo test --locked && cargo clippy --locked -- -D warnings` (with the prefix). Expected: PASS.
 
-- [ ] **Step 2: README.** Rewrite for 3.0.0: what it is (Rust + GPUI tray app for KDE Plasma dual-screen wallpapers), features (same list minus "Electron/Vite/ImageMagick/qdbus"; split is native, applies over D-Bus), prerequisites now only KDE Plasma 6 (no ImageMagick, no qdbus, no Node), install (AppImage from Releases; updates itself), build from source (`cargo build --release`, Rust 1.100 via `rust-toolchain.toml`, distro packages for Wayland/X11/xkbcommon/fontconfig), test (`cargo test`), release (push a `v<version>` tag matching Cargo.toml). Author `darkharasho` only.
+- [ ] **Step 2: README.** Rewrite for 3.0.0: what it is (Rust + GPUI tray app for KDE Plasma dual-screen wallpapers; a small background service plus a window opened on demand), features (same list minus "Electron/Vite/ImageMagick/qdbus"; split is native, applies over D-Bus), prerequisites now only KDE Plasma 6 (no ImageMagick, no qdbus, no Node), install (AppImage from Releases; updates itself), build from source (`cargo build --release`, Rust 1.100 via `rust-toolchain.toml`, distro packages for Wayland/X11/xkbcommon/fontconfig), test (`cargo test`), release (push a `v<version>` tag matching Cargo.toml). Author `darkharasho` only.
 
-- [ ] **Step 3: Memory.** With the release AppImage and the owner-like config (`HOME=$T`, 24-image fixtures and the 1000-image set): PSS idle in tray after 5 open/close cycles + 60 s; PSS with window open on the full 1000-image library after scrolling to the bottom; launch to visible window (time from exec to first frame, e.g. `WALLPAPER_SHUFFLER_DEBUG_LOG=1` logging first paint) vs v2.2.0 (`HOME=$T2` isolated, time to window via CDP `Page.loadEventFired`). Targets: ≤ 30 MB, ≤ 120 MB, launch no slower. Record the table. If a target is missed, stop and report rather than opening the PR.
+- [ ] **Step 3: Memory** (all values PSS + SwapPss via `scripts/headless/mem.sh`). In `run.sh mem --x11 --plasma` with the release AppImage and the owner-like config (`HOME=$T`, 24-image fixtures and the 1000-image set): (a) daemon alone, idle 60 s after start with `--hidden`; (b) daemon alone after 5 Show/close cycles (SNI `Activate`, wait for first paint, ✕ via `xdotool`) + 60 s; (c) daemon + window process summed with the window open on the 1000-image library after scrolling to the bottom; (d) `grep -c libvulkan /proc/<daemon>/maps` = 0; (e) launch to visible window: exec to first frame (`WALLPAPER_SHUFFLER_DEBUG_LOG=1` logs first paint in the window process, timed from the daemon's exec) vs v2.2.0 in the same kind of session (`HOME=$T2`, `--ozone-platform=x11`, time to CDP `Page.loadEventFired`). Baselines: Electron v2.2.0 window closed, all its processes summed — both the owner's running instance (reading `/proc` only) and the headless isolated one. Targets: (a), (b) ≤ 30 MB; (c) ≤ 120 MB; launch no slower. Record the table. If a target is missed, stop and report rather than opening the PR.
 
-- [ ] **Step 4: Manual checks** (owner's machine, documented in the PR): real two-screen apply; autostart after reboot (log out/in, rotation continues, Plasma-late case); close → tray → reopen; Quit.
+- [ ] **Step 4: Manual checks by the owner** (the agent does not open windows on the owner's display; list these in the PR for the owner to tick): real two-screen apply; autostart after reboot (log out/in, rotation continues, Plasma-late case); tray icon in the real panel, close → tray → reopen; window drag, double-click maximize, resize edges, minimize/maximize buttons on Wayland and X11; Quit. The agent may run the real-Plasma daemon smoke (Task 10b Step 6, with `WALLPAPER_SHUFFLER_NO_TRAY=1`) itself.
 
-- [ ] **Step 5: Commit and PR.** `git commit -m "chore: remove the Electron app; README for 3.0.0"`. Grep the branch's commit messages and the PR body for the owner's real name. `git push -u origin rust-gpui-rewrite`; `gh pr create` with: summary, fidelity pairs (Task 15), known differences, memory table, bridge results, manual checks, and the footer line. Run cargo-trim.
+- [ ] **Step 5: Commit and PR.** `git commit -m "chore: remove the Electron app; README for 3.0.0"`. Grep the branch's commit messages and the PR body for the owner's real name. `git push -u origin rust-gpui-rewrite`; `gh pr create` with: summary (process model B and why, Task 1 numbers), fidelity pairs (Task 15), known differences, memory table, bridge results, owner's manual checklist, and the footer line. Run cargo-trim.
 
 - [ ] **Step 6: Release only after the owner approves.** Do not tag. After the owner merges and says go: `git tag v3.0.0 && git push origin v3.0.0`, watch the workflow, check the release assets (`Wallpaper-Shuffler-3.0.0-linux-x86_64.AppImage`, `SHA256SUMS`, `latest-linux.yml`) and the notes text, then confirm the owner's v2.2.0 install updates.
