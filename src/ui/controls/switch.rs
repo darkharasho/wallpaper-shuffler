@@ -59,7 +59,7 @@ fn shadow(c: Rgba) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: c.into(),
         offset: point(px(0.), px(0.)),
-        blur_radius: px(12.),
+        blur_radius: crate::ui::theme::css_blur(12.),
         spread_radius: px(0.),
         inset: false,
     }]

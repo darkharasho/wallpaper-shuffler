@@ -249,7 +249,7 @@ impl Render for Slider {
                         .shadow(vec![BoxShadow {
                             color: rgba(0, 0, 0, 0.5).into(),
                             offset: point(px(0.), px(1.)),
-                            blur_radius: px(3.),
+                            blur_radius: crate::ui::theme::css_blur(3.),
                             spread_radius: px(0.),
                             inset: false,
                         }]),

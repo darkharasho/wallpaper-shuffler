@@ -212,7 +212,7 @@ pub fn titlebar(
             div().flex_none().size(px(8.)).rounded_full().bg(TEXT_MAIN).shadow(vec![BoxShadow {
                 color: rgba(255, 255, 255, 0.5).into(),
                 offset: point(px(0.), px(0.)),
-                blur_radius: px(8.),
+                blur_radius: crate::ui::theme::css_blur(8.),
                 spread_radius: px(0.),
                 inset: false,
             }]),

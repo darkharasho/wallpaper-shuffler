@@ -264,7 +264,7 @@ impl Gallery {
                 BoxShadow {
                     color: rgba(99, 102, 241, 0.4).into(),
                     offset: point(px(0.), px(0.)),
-                    blur_radius: px(15.),
+                    blur_radius: crate::ui::theme::css_blur(15.),
                     spread_radius: px(0.),
                     inset: false,
                 },
@@ -275,7 +275,7 @@ impl Gallery {
         let hover_shadow = BoxShadow {
             color: rgba(0, 0, 0, 0.5).into(),
             offset: point(px(0.), px(4.)),
-            blur_radius: px(12.),
+            blur_radius: crate::ui::theme::css_blur(12.),
             spread_radius: px(0.),
             inset: false,
         };

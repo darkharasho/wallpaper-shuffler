@@ -16,6 +16,12 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Rgba {
     Rgba { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }
 }
 
+/// A CSS `box-shadow` blur of `css_px` as GPUI's `blur_radius`: CSS blurs with sigma = blur / 2,
+/// GPUI's shader uses `blur_radius` as the sigma itself.
+pub fn css_blur(css_px: f32) -> Pixels {
+    px(css_px / 2.0)
+}
+
 pub const BG_BASE: Rgba = rgb(0x000000);
 pub const SURFACE: Rgba = rgb(0x0a0a0a);
 pub const SURFACE_STRONG: Rgba = rgb(0x141414);

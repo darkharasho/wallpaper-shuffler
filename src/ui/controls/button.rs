@@ -53,7 +53,7 @@ fn glow(g: Option<(f32, gpui::Rgba)>) -> Vec<BoxShadow> {
     g.map(|(blur, c)| BoxShadow {
         color: c.into(),
         offset: point(px(0.), px(0.)),
-        blur_radius: px(blur),
+        blur_radius: crate::ui::theme::css_blur(blur),
         spread_radius: px(0.),
         inset: false,
     })
