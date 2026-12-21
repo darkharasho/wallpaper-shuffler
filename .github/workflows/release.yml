@@ -97,13 +97,17 @@ jobs:
       - name: Check the notes for forbidden names
         run: |
           [ -n "$FORBIDDEN_NAMES" ] || { echo "::error::secret RELEASE_FORBIDDEN_NAMES is not set"; exit 1; }
-          if grep -Eiq -- "$FORBIDDEN_NAMES" notes.md; then
-            echo "::error::release notes contain a forbidden name"; exit 1
-          fi
+          # grep exits 1 for "no match" and 2 for an error such as an invalid regex: only 1 is clean.
+          check() {
+            local rc=0
+            grep -Eiq -- "$FORBIDDEN_NAMES" "$1" || rc=$?
+            [ "$rc" -le 1 ] || { echo "::error::RELEASE_FORBIDDEN_NAMES is not a valid regex"; exit 1; }
+            [ "$rc" -eq 1 ] || { echo "::error::$2 contains a forbidden name"; exit 1; }
+          }
+          check notes.md "release notes"
           # The release title is public text too.
-          if grep -Eiq -- "$FORBIDDEN_NAMES" <<< "Wallpaper Shuffler $TAG"; then
-            echo "::error::release title contains a forbidden name"; exit 1
-          fi
+          printf '%s\n' "Wallpaper Shuffler $TAG" > title.txt
+          check title.txt "release title"
       - name: Publish release
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
