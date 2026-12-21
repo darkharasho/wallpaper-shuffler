@@ -49,6 +49,8 @@ pub fn run() -> ExitCode {
         }
     };
     gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
+        // Chromium draws greyscale text; GPUI's Linux default is subpixel (colour fringes).
+        cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
         let model = cx.new(|_| ClientModel::new(client, snapshot));
         let memory = memory.unwrap_or_default();
         open_main_window(cx, model.clone(), &memory);

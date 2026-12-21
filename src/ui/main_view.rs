@@ -78,8 +78,9 @@ impl MainView {
                 v.shuffling = false;
                 match result {
                     Ok(()) => {
-                        if let Some(m) = ok {
-                            v.show_status(m, StatusKind::Success, cx);
+                        match ok {
+                            Some(m) => v.show_status(m, StatusKind::Success, cx),
+                            None => cx.notify(),
                         }
                     }
                     Err(e) => {
@@ -87,7 +88,6 @@ impl MainView {
                         v.show_status(e, StatusKind::Error, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();

@@ -52,7 +52,7 @@ fn frame(p: f32) -> (Rgba, Rgba, Rgba, Rgba, f32) {
     let border = mix(BORDER_STRONG, ACCENT, p);
     let glow = mix(rgba(67, 56, 202, 0.0), rgba(67, 56, 202, 0.5), p);
     let knob = mix(TEXT_MUTED, BG_BASE, p);
-    (bg, border, glow, knob, KNOB_X_OFF + KNOB_TRAVEL * p)
+    (bg, border, glow, knob, knob_x(false) + (knob_x(true) - knob_x(false)) * p)
 }
 
 fn shadow(c: Rgba) -> Vec<BoxShadow> {
