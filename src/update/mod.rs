@@ -5,6 +5,8 @@
 //! checks it against the sums and swaps the file at `$APPIMAGE` in place; the new version
 //! runs after a restart. GPUI-free: the daemon uses this.
 
+pub mod bridge;
+
 use std::{
     fs,
     io::{self, Read, Write},

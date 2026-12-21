@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Shuffler
+Comment=Desktop wallpaper management app with built-in rotation controls for KDE Plasma
+Exec=wallpaper-shuffler %U
+Icon=wallpaper-shuffler
+Terminal=false
+Categories=Utility;
+StartupWMClass=wallpaper-shuffler

@@ -1,0 +1,4 @@
+#!/bin/sh
+# One binary: the daemon spawns `current_exe() --window`, which resolves inside the live mount.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/wallpaper-shuffler" "$@"

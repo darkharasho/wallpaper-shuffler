@@ -1,0 +1,113 @@
+name: release
+
+# Push a `v<version>` tag (matching [package] version in Cargo.toml) to build the AppImage and
+# publish the release. Manual runs build without publishing. The release carries
+# `latest-linux.yml` so 2.x (Electron) installs update into the Rust build.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Read-only by default; only the publish job can write releases.
+# Actions are pinned to commits (tag in the comment); bump them deliberately.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: v
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          [ -n "$version" ] || { echo "::error::no package version in Cargo.toml"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    # The oldest supported runner, so the binary runs on older glibc.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev \
+            libfuse2 desktop-file-utils
+      - name: Rust (version from rust-toolchain.toml)
+        shell: bash
+        run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the AppImage, latest-linux.yml and SHA256SUMS
+        run: scripts/build-appimage.sh "$VERSION"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+      # Repo secret: an extended regex of names that must never appear in release text
+      # (kept out of this public file on purpose).
+      FORBIDDEN_NAMES: ${{ secrets.RELEASE_FORBIDDEN_NAMES }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Release notes
+        run: |
+          # Fixed template: no generated notes, so no author lists.
+          cat > notes.md <<NOTES
+          Wallpaper Shuffler $VERSION, rewritten in Rust.
+
+          - Install: download \`Wallpaper-Shuffler-$VERSION-linux-x86_64.AppImage\`, make it executable and run it.
+          - Existing 2.x installs update to this version automatically.
+          - Verify downloads against \`SHA256SUMS\`.
+          NOTES
+          cat notes.md
+      - name: Check the notes for forbidden names
+        run: |
+          [ -n "$FORBIDDEN_NAMES" ] || { echo "::error::secret RELEASE_FORBIDDEN_NAMES is not set"; exit 1; }
+          if grep -Eiq -- "$FORBIDDEN_NAMES" notes.md; then
+            echo "::error::release notes contain a forbidden name"; exit 1
+          fi
+          # The release title is public text too.
+          if grep -Eiq -- "$FORBIDDEN_NAMES" <<< "Wallpaper Shuffler $TAG"; then
+            echo "::error::release title contains a forbidden name"; exit 1
+          fi
+      - name: Publish release
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "Wallpaper Shuffler $TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --latest
