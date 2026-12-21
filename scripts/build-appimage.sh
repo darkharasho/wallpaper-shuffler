@@ -12,12 +12,20 @@ DIST=$(realpath -m "${DIST_DIR:-dist}")
 WORK=$(realpath -m "${WORK_DIR:-target/appimage}")
 IMAGE="Wallpaper-Shuffler-$VERSION-linux-x86_64.AppImage"
 
+# Build paths must not leak into the binary (panic locations, debug info). The more specific
+# prefix goes last: rustc uses the last matching --remap-path-prefix.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home/user --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$ROOT=/build"
+
 cargo build --release --locked --bins
+
+# Fail on any build-machine path left in the release artifacts. Run on the unpacked binary
+# (the AppImage is compressed) and on the text files that ship beside it.
+scripts/check-no-build-paths.sh "${CARGO_TARGET_DIR:-target}/release/wallpaper-shuffler"
 
 rm -rf "$WORK"
 mkdir -p "$DIST" "$WORK"
 app="$WORK/AppDir"
-install -Dm755 target/release/wallpaper-shuffler "$app/usr/bin/wallpaper-shuffler"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/wallpaper-shuffler" "$app/usr/bin/wallpaper-shuffler"
 install -Dm755 packaging/linux/AppRun "$app/AppRun"
 install -Dm644 packaging/linux/wallpaper-shuffler.desktop "$app/wallpaper-shuffler.desktop"
 install -Dm644 packaging/linux/wallpaper-shuffler.desktop "$app/usr/share/applications/wallpaper-shuffler.desktop"
@@ -43,6 +51,7 @@ ARCH=x86_64 "$WORK/appimagetool" --appimage-extract-and-run --no-appstream \
   --runtime-file "$WORK/runtime-x86_64" "$app" "$DIST/$IMAGE"
 
 # electron-updater metadata: lets 2.x installs update into this build.
-target/release/gen-latest-yml "$DIST/$IMAGE" "$VERSION" > "$DIST/latest-linux.yml"
+"${CARGO_TARGET_DIR:-target}/release/gen-latest-yml" "$DIST/$IMAGE" "$VERSION" > "$DIST/latest-linux.yml"
 (cd "$DIST" && rm -f SHA256SUMS && sha256sum -- "$IMAGE" latest-linux.yml > SHA256SUMS)
+scripts/check-no-build-paths.sh "$DIST/latest-linux.yml" "$DIST/SHA256SUMS"
 ls -la "$DIST"
