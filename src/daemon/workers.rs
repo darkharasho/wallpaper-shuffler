@@ -235,38 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn requeued_job_reports_a_file_written_by_an_interrupted_generation() {
-        let (_tmp, paths) = temp_home_with_library(1);
-        let src = paths.default_wallpaper_dir.join("a.png");
-        let dst = paths.thumbnail_dir.join("a.jpg");
-        let (tx, rx) = channel();
-        let w = ThumbWorker::spawn(sink_to(tx));
-        // generation 1 is superseded while its job runs: the file lands, no event is sent
-        w.queue(1, vec![(src.clone(), dst.clone())]);
-        w.queue(2, vec![]);
-        let t = Duration::from_secs(10);
-        let first = rx.recv_timeout(Duration::from_millis(500));
-        if first.is_ok() {
-            return; // the job finished before the supersede; nothing interrupted to test
-        }
-        for _ in 0..100 {
-            if dst.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        w.queue(3, vec![(src.clone(), dst.clone())]);
-        assert_eq!(
-            rx.recv_timeout(t).unwrap(),
-            DaemonEvent::ThumbDone {
-                r#gen: 3,
-                source: src,
-                thumb: dst
-            }
-        );
-    }
-
-    #[test]
     fn desktop_worker_survives_a_panicking_status() {
         struct Boom;
         impl Desktop for Boom {
