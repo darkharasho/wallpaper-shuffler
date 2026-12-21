@@ -1,4 +1,4 @@
-use std::process::exit;
+use std::process::{ExitCode, exit};
 
 use wallpaper_shuffler::core::Core;
 use wallpaper_shuffler::core::paths::Paths;
@@ -7,13 +7,11 @@ use wallpaper_shuffler::daemon::state::StartOptions;
 use wallpaper_shuffler::ipc::instance::{Instance, acquire, runtime_dir, socket_path};
 use wallpaper_shuffler::plasma::{DependencyStatus, NOT_READY_MESSAGE};
 
-fn main() {
+fn main() -> ExitCode {
     // Unknown arguments (`--no-sandbox`, `%U`, ...) are ignored.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--window") {
-        // The GPUI window process arrives in Task 11.
-        eprintln!("wallpaper-shuffler: the window process is not built yet");
-        exit(2);
+        return wallpaper_shuffler::window::run();
     }
     let hidden = args.iter().any(|a| a == "--hidden");
 

@@ -5,3 +5,5 @@ pub mod ipc;
 pub mod plasma;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod ui;
+pub mod window;
