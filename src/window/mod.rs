@@ -27,6 +27,14 @@ pub const MIN_SIZE: (f32, f32) = (1080.0, 760.0);
 
 /// The `--window` entry point.
 pub fn run() -> ExitCode {
+    // Keep the heap small: big decode buffers go through mmap (returned on free) and the
+    // few threads share two arenas instead of one each. First thing, before the client's
+    // reader thread or any GPUI thread exists.
+    // SAFETY: mallopt only sets allocator parameters; no other thread exists yet.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     let path = socket_path(&runtime_dir(), &Paths::from_env().config_dir);
     let (client, snapshot, memory, rx) = match CoreClient::connect(&path) {
         Ok(v) => v,
@@ -48,13 +56,6 @@ pub fn run() -> ExitCode {
             };
         }
     };
-    // Keep the heap small: big decode buffers go through mmap (returned on free) and the
-    // few threads share two arenas instead of one each.
-    // SAFETY: mallopt only sets allocator parameters; called before other threads start.
-    unsafe {
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-    }
     gpui_platform::application().with_quit_mode(QuitMode::Explicit).run(move |cx: &mut App| {
         // Chromium draws greyscale text; GPUI's Linux default is subpixel (colour fringes).
         cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
