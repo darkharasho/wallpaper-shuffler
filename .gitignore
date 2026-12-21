@@ -1,11 +1,7 @@
-node_modules/
+target/
 dist/
-dist-electron/
-build/
+dist_out/
+graphify-out/
 *.log
-.DS_Store
 .cache/
 .env
-dist_out/graphify-out/
-
-target/

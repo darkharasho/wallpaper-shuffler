@@ -1,63 +1,74 @@
 # Wallpaper Shuffler
 
-A sleek, Electron-based desktop wallpaper control center designed specifically for KDE Plasma environments with dual-monitor setups. Build your wallpaper rotation, set cadence rules, and apply dual-screen wallpapers seamlessly without relying on external system timers.
+A small Rust tray app for KDE Plasma that rotates dual-screen wallpapers. Build a library of wide images, set how often they change, and the app splits each one down the middle and applies one half to each monitor.
+
+It is made of two parts: a small background service that lives in the system tray, runs the rotation timer and talks to Plasma, and a window (built with [GPUI](https://www.gpui.rs/)) that opens on demand and closes again. While the window is closed, only the background service stays in memory.
 
 ## Features
 
-- **Dual-Monitor Splitting:** Automatically slices wide wallpapers down the middle for perfect dual-screen framing using ImageMagick.
-- **KDE Plasma Native:** Applies images directly to your active KDE Plasma desktop via `qdbus` background scripting.
-- **Smart Rotation:** Intelligent shuffle mode with immediate repeat avoidance, or strictly sequential A-to-Z sorting.
-- **Modern UI:** Built with Vite and Electron, featuring a premium dark indigo interface with soft glowing neon highlights.
-- **Background Timers:** Calculates live rotation countdowns via internal IPC messaging.
+- **Dual-monitor splitting:** wide wallpapers are cut in half natively and each half is applied to its own screen. No external image tools are needed.
+- **KDE Plasma native:** wallpapers are applied over D-Bus to the running Plasma shell.
+- **Smart rotation:** shuffle with immediate repeat avoidance, or strictly sequential A-to-Z, on an interval you choose.
+- **Tray first:** closing the window leaves the service running. Use the tray menu to show the window, shuffle now, pause rotation, toggle start on login, or quit.
+- **Start on login:** optional autostart that opens straight to the tray.
+- **Self-updating:** checks GitHub Releases and updates the AppImage in place.
+- **Modern UI:** a dark indigo interface with soft glowing highlights and a searchable wallpaper gallery.
 
-## Prerequisites & Dependencies
+## Requirements
 
-Because this app manipulates the active X11/Wayland desktop environment and slices high-resolution images, it requires a few system-level dependencies:
+KDE Plasma 6 (Wayland or X11). Nothing else: no ImageMagick, no `qdbus`, no Node.
 
-### 1. Node.js & npm
-Required for the Electron environment and the Vite build system.
+## Install
 
-### 2. ImageMagick (`magick`)
-Used internally in the background to cleanly slice wide wallpapers into distinct left/right images for each display.
+Download `Wallpaper-Shuffler-<version>-linux-x86_64.AppImage` from the [Releases](https://github.com/darkharasho/wallpaper-shuffler/releases) page, make it executable and run it:
+
 ```bash
-# Fedora / Bazzite
-sudo dnf install ImageMagick
-
-# Ubuntu / Debian
-sudo apt-get install imagemagick
-
-# Arch Linux
-sudo pacman -S imagemagick
+chmod +x Wallpaper-Shuffler-*-linux-x86_64.AppImage
+./Wallpaper-Shuffler-*-linux-x86_64.AppImage
 ```
 
-### 3. qdbus
-Used to communicate directly with the KDE Plasma shell to inject the new wallpaper configurations. This is usually pre-installed on most modern KDE distributions.
-```bash
-# Fedora / Bazzite (typically included)
-sudo dnf install qt5-qttools
+The app updates itself from then on. `SHA256SUMS` is published next to each release.
 
-# Ubuntu / Debian
-sudo apt-get install qdbus-qt5
+## Build from source
+
+The Rust toolchain version is pinned by `rust-toolchain.toml` (Rust 1.100), so `rustup` picks it up on its own. You also need the development packages for Wayland, X11/XCB, xkbcommon (including the X11 part), Vulkan, fontconfig and freetype. On Debian/Ubuntu:
+
+```bash
+sudo apt-get install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+  libxcb1-dev libvulkan-dev libfontconfig-dev libfreetype-dev
 ```
 
-## Setup & Installation
+Then:
 
-Navigate to the project directory and install the required npm dependencies:
 ```bash
-npm install
+cargo build --release
+./target/release/wallpaper-shuffler
 ```
 
-## Commands
+Useful flags: `--hidden` starts only the tray service; `--window` opens only the window (it needs the service running).
 
-### Development Mode
-During UI development or debugging, boot the app with the Vite Hot Module Replacement (HMR) server so CSS and React changes refresh the window instantly:
+To build the AppImage and its update metadata: `scripts/build-appimage.sh <version>`.
+
+## Test
+
 ```bash
-npm run dev
+cargo test
+cargo clippy --all-targets -- -D warnings
 ```
 
-### Production Build
-To bundle the frontend application assets and run the standalone Electron build:
+The scripts in `scripts/headless/` drive the real app inside a private virtual KWin session, so nothing opens on your desktop.
+
+## Release
+
+Set `version` in `Cargo.toml`, merge, then push a tag that matches it:
+
 ```bash
-npm run build
-npm start
+git tag v3.0.0
+git push origin v3.0.0
 ```
+
+The release workflow builds the AppImage, `SHA256SUMS` and `latest-linux.yml` and publishes them.
+
+## Author
+
+darkharasho
