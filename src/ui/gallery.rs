@@ -7,15 +7,16 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, BoxShadow, Context, Entity, FocusHandle, Task, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    WeakEntity, Window, canvas, div, img, point, px, relative,
+    AppContext, BoxShadow, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, WeakEntity, Window,
+    canvas, div, img, point, px, relative,
 };
 
 use super::controls::search_input::{SearchEvent, SearchInput};
@@ -38,12 +39,20 @@ const COLUMN_GAP: f32 = 40.0;
 
 /// `renderGrid`'s empty message: filter without matches vs nothing in the folder.
 pub fn empty_message(library_len: usize) -> &'static str {
-    if library_len > 0 { "No wallpapers match the current filter." } else { "No image files found in this folder yet." }
+    if library_len > 0 {
+        "No wallpapers match the current filter."
+    } else {
+        "No image files found in this folder yet."
+    }
 }
 
 /// `${formatBytes(size)} • ${formatTimestamp(modifiedAt)}`.
 pub fn card_meta(size: u64, modified_at: f64, tz: &jiff::tz::TimeZone) -> String {
-    format!("{} • {}", format_bytes(Some(size as f64)), format_timestamp(Some(modified_at), tz))
+    format!(
+        "{} • {}",
+        format_bytes(Some(size as f64)),
+        format_timestamp(Some(modified_at), tz)
+    )
 }
 
 /// Rows of a `cols`-column grid holding `n` cards.
@@ -53,7 +62,11 @@ pub fn row_count(n: usize, cols: usize) -> usize {
 
 /// `rows*row_h + (rows-1)*gap`, 0 without rows.
 pub fn grid_height(rows: usize, row_h: f32, gap: f32) -> f32 {
-    if rows == 0 { 0.0 } else { rows as f32 * row_h + (rows as f32 - 1.0) * gap }
+    if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * row_h + (rows as f32 - 1.0) * gap
+    }
 }
 
 /// `(index, x, y)` (relative to the grid's top left) of the cards in `rows`.
@@ -81,9 +94,12 @@ pub fn place_cards(
 
 /// The offset to restore: the remembered one, kept inside what the page can scroll.
 pub fn restore_offset(saved: f32, max_offset: f32) -> f32 {
-    if saved.is_nan() { 0.0 } else { saved.clamp(0.0, max_offset.max(0.0)) }
+    if saved.is_nan() {
+        0.0
+    } else {
+        saved.clamp(0.0, max_offset.max(0.0))
+    }
 }
-
 
 /// A point as `(x, y)` in pixels.
 type Pt = (f32, f32);
@@ -95,7 +111,12 @@ pub fn rounded_rect_outline(w: f32, h: f32, r: f32) -> Vec<Pt> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let mut pts = vec![(r, 0.0), (w - r, 0.0)];
     // Corner centres with the angle each arc starts at (clockwise, y down).
-    let corners = [(w - r, r, -90.0f32), (w - r, h - r, 0.0), (r, h - r, 90.0), (r, r, 180.0)];
+    let corners = [
+        (w - r, r, -90.0f32),
+        (w - r, h - r, 0.0),
+        (r, h - r, 90.0),
+        (r, r, 180.0),
+    ];
     for (i, (cx, cy, start)) in corners.iter().enumerate() {
         for k in 1..=STEPS {
             let a = (start + 90.0 * k as f32 / STEPS as f32).to_radians();
@@ -119,7 +140,10 @@ fn dashed_border(color: gpui::Rgba) -> impl IntoElement {
         |_, _, _| {},
         move |b, _, window, _| {
             // Chromium snaps the box to whole pixels (125.2 -> 125); a fractional edge would smear.
-            let (w, h) = (f32::from(b.size.width).round() - 1.0, f32::from(b.size.height).round() - 1.0);
+            let (w, h) = (
+                f32::from(b.size.width).round() - 1.0,
+                f32::from(b.size.height).round() - 1.0,
+            );
             let outline = rounded_rect_outline(w, h, 7.5);
             let mut path = gpui::PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(2.)]);
             let (ox, oy) = (b.origin.x.round(), b.origin.y.round());
@@ -180,10 +204,13 @@ impl Gallery {
         let subs = vec![
             cx.observe(&model, |_, _, cx| cx.notify()),
             cx.observe(&search, |_, _, cx| cx.notify()),
-            cx.subscribe(&search, |this, _, SearchEvent::Changed(text): &SearchEvent, cx| {
-                this.query = text.clone();
-                cx.notify();
-            }),
+            cx.subscribe(
+                &search,
+                |this, _, SearchEvent::Changed(text): &SearchEvent, cx| {
+                    this.query = text.clone();
+                    cx.notify();
+                },
+            ),
         ];
         Self {
             main,
@@ -213,7 +240,13 @@ impl Gallery {
 
     fn toolbar(&self) -> impl IntoElement {
         let heading = div()
-            .child(div().mb(px(4.)).child(tracked("GALLERY", px(12.), FontWeight::MEDIUM, TEXT_MUTED.into(), 0.05)))
+            .child(div().mb(px(4.)).child(tracked(
+                "GALLERY",
+                px(12.),
+                FontWeight::MEDIUM,
+                TEXT_MUTED.into(),
+                0.05,
+            )))
             .child(
                 div()
                     .text_size(px(16.))
@@ -228,7 +261,13 @@ impl Gallery {
             .flex_none()
             .gap(px(6.))
             .min_w(px(240.))
-            .child(div().text_size(px(12.8)).line_height(px(19.2)).text_color(TEXT_MUTED).child("Filter"))
+            .child(
+                div()
+                    .text_size(px(12.8))
+                    .line_height(px(19.2))
+                    .text_color(TEXT_MUTED)
+                    .child("Filter"),
+            )
             .child(self.search.clone());
         div()
             .flex()
@@ -353,7 +392,11 @@ impl Gallery {
             .shadow(shadows)
             .hover(move |s| {
                 let s = s.top(px(lift));
-                if active { s } else { s.border_color(BORDER_STRONG).shadow(vec![hover_shadow]) }
+                if active {
+                    s
+                } else {
+                    s.border_color(BORDER_STRONG).shadow(vec![hover_shadow])
+                }
             })
             .focus_visible(move |s| s.shadow(vec![focus_ring]))
             .on_click(cx.listener(move |this, _, _, cx| this.apply(path.clone(), cx)))
@@ -366,7 +409,10 @@ impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (library, current) = {
             let m = self.model.read(cx);
-            (m.library.clone(), m.current.as_ref().map(|c| c.path.clone()))
+            (
+                m.library.clone(),
+                m.current.as_ref().map(|c| c.path.clone()),
+            )
         };
         let items = library::filter(&library, &self.query);
 
@@ -382,22 +428,27 @@ impl Render for Gallery {
 
         let body = if items.is_empty() {
             // A grid item of the first column, in the grid's paint containment.
-            div().w_full().overflow_hidden().child(div()
-                .w(px(geo.card_w))
-                .px(px(40.))
-                // GPUI sets plain text 1 px lower than Chromium (measured).
-                .pt(px(38.))
-                .pb(px(41.))
-                .text_center()
-                .text_color(TEXT_MUTED)
-                .text_size(px(14.4))
-                .line_height(relative(1.5))
-                .relative()
-                // The 1 px border's space; the dashes are drawn by `dashed_border`.
-                .border_1()
-                .border_color(rgba(0, 0, 0, 0.0))
-                .child(dashed_border(BORDER_STRONG))
-                .child(empty_message(library.len())))
+            div()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(geo.card_w))
+                        .px(px(40.))
+                        // GPUI sets plain text 1 px lower than Chromium (measured).
+                        .pt(px(38.))
+                        .pb(px(41.))
+                        .text_center()
+                        .text_color(TEXT_MUTED)
+                        .text_size(px(14.4))
+                        .line_height(relative(1.5))
+                        .relative()
+                        // The 1 px border's space; the dashes are drawn by `dashed_border`.
+                        .border_1()
+                        .border_color(rgba(0, 0, 0, 0.0))
+                        .child(dashed_border(BORDER_STRONG))
+                        .child(empty_message(library.len())),
+                )
                 .into_any_element()
         } else {
             let rows = row_count(items.len(), geo.cols);
@@ -405,29 +456,50 @@ impl Render for Gallery {
                 h if h > 0.0 => h,
                 _ => f32::from(window.viewport_size().height) - TITLEBAR_H,
             };
-            let top = self.grid_y.get().unwrap_or(GRID_TOP_GUESS) + f32::from(self.scroll.offset().y);
+            let top =
+                self.grid_y.get().unwrap_or(GRID_TOP_GUESS) + f32::from(self.scroll.offset().y);
             let range = visible_rows(top, page_h, geo.row_h, GRID_GAP, rows, 1);
-            let placed = place_cards(range, geo.cols, items.len(), geo.card_w, geo.row_h, GRID_GAP);
-            let (grid_y, max_off) = (self.grid_y.get().unwrap_or(GRID_TOP_GUESS), f32::from(self.scroll.max_offset().y));
+            let placed = place_cards(
+                range,
+                geo.cols,
+                items.len(),
+                geo.card_w,
+                geo.row_h,
+                GRID_GAP,
+            );
+            let (grid_y, max_off) = (
+                self.grid_y.get().unwrap_or(GRID_TOP_GUESS),
+                f32::from(self.scroll.max_offset().y),
+            );
             // Decode at the size shown; keep the built cards plus one row.
             let target = target_size(geo.card_w - 2.0, window.scale_factor());
             let keep = placed.len() + geo.cols;
-            self.cache.update(cx, |c, cx| c.configure(target, keep, window, cx));
+            self.cache
+                .update(cx, |c, cx| c.configure(target, keep, window, cx));
             // Focus handles by wallpaper (not by position, so a filter never moves focus).
-            let keys: Vec<u64> = placed.iter().map(|(i, _, _)| path_key(&items[*i].path)).collect();
+            let keys: Vec<u64> = placed
+                .iter()
+                .map(|(i, _, _)| path_key(&items[*i].path))
+                .collect();
             let live: HashSet<u64> = keys.iter().copied().collect();
             self.card_focus.retain(|k, _| live.contains(k));
             for k in &keys {
-                self.card_focus.entry(*k).or_insert_with(|| cx.focus_handle().tab_stop(true));
+                self.card_focus
+                    .entry(*k)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
             }
             // Tab / Shift+Tab onto a card scrolls it into view so the next row gets built.
-            let focused = placed.iter().zip(&keys).find(|(_, k)| self.card_focus[*k].is_focused(window));
+            let focused = placed
+                .iter()
+                .zip(&keys)
+                .find(|(_, k)| self.card_focus[*k].is_focused(window));
             match focused {
                 Some(((_, _, y), k)) if self.last_focus != Some(*k) => {
                     self.last_focus = Some(*k);
                     let off = f32::from(self.scroll.offset().y);
                     if let Some(new) = scroll_into_view(grid_y + y, geo.row_h, off, page_h, 16.0) {
-                        self.scroll.set_offset(point(px(0.), px(new.clamp(-max_off, 0.0))));
+                        self.scroll
+                            .set_offset(point(px(0.), px(new.clamp(-max_off, 0.0))));
                         cx.notify();
                     }
                 }
@@ -437,7 +509,9 @@ impl Render for Gallery {
             // Give freed heap back to the OS shortly after the visible rows stop changing.
             if range_changed(&mut self.last_rows, &placed, geo.cols) {
                 self.trim = Some(cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
                     // SAFETY: plain libc call without arguments that can be invalid.
                     unsafe { libc::malloc_trim(0) };
                 }));
@@ -448,7 +522,17 @@ impl Render for Gallery {
                 .map(|((i, x, y), k)| {
                     let item = items[i];
                     let active = current.as_deref() == Some(item.path.as_path());
-                    self.card(k, &self.card_focus[&k], item, active, x, y, geo.card_w, geo.row_h, &*cx)
+                    self.card(
+                        k,
+                        &self.card_focus[&k],
+                        item,
+                        active,
+                        x,
+                        y,
+                        geo.card_w,
+                        geo.row_h,
+                        &*cx,
+                    )
                 })
                 .collect();
             let measure = {
@@ -457,7 +541,8 @@ impl Render for Gallery {
                 let view = cx.entity_id();
                 canvas(
                     move |b, _, cx| {
-                        let y = f32::from(b.origin.y - scroll.bounds().origin.y - scroll.offset().y);
+                        let y =
+                            f32::from(b.origin.y - scroll.bounds().origin.y - scroll.offset().y);
                         if cell.get().is_none_or(|old| (old - y).abs() > 0.5) {
                             cell.set(Some(y));
                             cx.notify(view);
@@ -491,7 +576,13 @@ impl Render for Gallery {
                 .into_any_element()
         };
 
-        div().flex().flex_col().gap(px(24.)).w_full().child(self.toolbar()).child(body)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .w_full()
+            .child(self.toolbar())
+            .child(body)
     }
 }
 
@@ -541,7 +632,10 @@ mod tests {
     #[test]
     fn card_meta_text() {
         let utc = jiff::tz::TimeZone::UTC;
-        assert_eq!(card_meta(18_432, 1700000000123.0, &utc), "18 KB • Nov 14, 10:13 PM");
+        assert_eq!(
+            card_meta(18_432, 1700000000123.0, &utc),
+            "18 KB • Nov 14, 10:13 PM"
+        );
     }
 
     #[test]
@@ -559,7 +653,13 @@ mod tests {
         let p = place_cards(1..3, 3, 8, 100.0, 50.0, 10.0);
         assert_eq!(
             p,
-            vec![(3, 0.0, 60.0), (4, 110.0, 60.0), (5, 220.0, 60.0), (6, 0.0, 120.0), (7, 110.0, 120.0)]
+            vec![
+                (3, 0.0, 60.0),
+                (4, 110.0, 60.0),
+                (5, 220.0, 60.0),
+                (6, 0.0, 120.0),
+                (7, 110.0, 120.0)
+            ]
         );
         assert!(place_cards(0..0, 3, 8, 100.0, 50.0, 10.0).is_empty());
         // Rows past the end yield nothing.
@@ -572,10 +672,20 @@ mod tests {
         assert_eq!(o[0], (8.0, 0.0));
         assert_eq!(o[1], (92.0, 0.0));
         // Every point lies inside the box.
-        assert!(o.iter().all(|p| (0.0..=100.0).contains(&p.0) && (0.0..=50.0).contains(&p.1)));
+        assert!(
+            o.iter()
+                .all(|p| (0.0..=100.0).contains(&p.0) && (0.0..=50.0).contains(&p.1))
+        );
         // Perimeter ~ 2*(84+34) + 2*pi*8.
-        let len: f32 = o.iter().zip(o.iter().cycle().skip(1)).map(|(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()).sum();
-        assert!((len - (2.0 * 118.0 + 2.0 * std::f32::consts::PI * 8.0)).abs() < 1.0, "{len}");
+        let len: f32 = o
+            .iter()
+            .zip(o.iter().cycle().skip(1))
+            .map(|(a, b)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt())
+            .sum();
+        assert!(
+            (len - (2.0 * 118.0 + 2.0 * std::f32::consts::PI * 8.0)).abs() < 1.0,
+            "{len}"
+        );
     }
 
     #[test]
@@ -583,9 +693,15 @@ mod tests {
         // Card at content 1000..1190, viewport 800 high.
         assert_eq!(scroll_into_view(1000.0, 190.0, -500.0, 800.0, 16.0), None);
         // Below the viewport: its bottom lands 16 px above the viewport's bottom.
-        assert_eq!(scroll_into_view(1000.0, 190.0, -300.0, 800.0, 16.0), Some(-406.0));
+        assert_eq!(
+            scroll_into_view(1000.0, 190.0, -300.0, 800.0, 16.0),
+            Some(-406.0)
+        );
         // Above the viewport: its top lands 16 px below the top.
-        assert_eq!(scroll_into_view(1000.0, 190.0, -1100.0, 800.0, 16.0), Some(-984.0));
+        assert_eq!(
+            scroll_into_view(1000.0, 190.0, -1100.0, 800.0, 16.0),
+            Some(-984.0)
+        );
         // Near the page top it cannot scroll above 0.
         assert_eq!(scroll_into_view(5.0, 190.0, -100.0, 800.0, 16.0), Some(0.0));
     }
@@ -606,7 +722,11 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var("FIXTURES").expect("set FIXTURES"));
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..1000u32 {
-            let (r0, g0, b0) = ((i * 37) % 200 + 30, (i * 91) % 200 + 30, (i * 53) % 200 + 30);
+            let (r0, g0, b0) = (
+                (i * 37) % 200 + 30,
+                (i * 91) % 200 + 30,
+                (i * 53) % 200 + 30,
+            );
             let stripe = (i * 7) % 1900;
             let img = image::RgbImage::from_fn(1920, 540, |x, y| {
                 let t = x as f32 / 1919.0;

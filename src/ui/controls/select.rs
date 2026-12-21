@@ -6,8 +6,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, Bounds, ClickEvent, Context, CursorStyle, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, LineCap, LineJoin, MouseButton, MouseDownEvent, ParentElement,
-    PathBuilder, PathStyle, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
-    StrokeOptions, Window, anchored, canvas, deferred, div, point, px,
+    PathBuilder, PathStyle, Pixels, Render, SharedString, StatefulInteractiveElement,
+    StrokeOptions, Styled, Window, anchored, canvas, deferred, div, point, px,
 };
 
 use crate::ui::theme::*;
@@ -51,7 +51,12 @@ pub enum SelectEvent<T> {
 impl<T: Copy + PartialEq + 'static> EventEmitter<SelectEvent<T>> for Select<T> {}
 
 impl<T: Copy + PartialEq + 'static> Select<T> {
-    pub fn new(id: impl Into<SharedString>, options: Vec<(T, SharedString)>, value: T, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        id: impl Into<SharedString>,
+        options: Vec<(T, SharedString)>,
+        value: T,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             options,
             value,
@@ -76,7 +81,9 @@ impl<T: Copy + PartialEq + 'static> Select<T> {
     }
 
     fn label(&self) -> SharedString {
-        self.index().map(|i| self.options[i].1.clone()).unwrap_or_default()
+        self.index()
+            .map(|i| self.options[i].1.clone())
+            .unwrap_or_default()
     }
 
     fn choose(&mut self, value: T, cx: &mut Context<Self>) {
@@ -123,7 +130,8 @@ impl<T: Copy + PartialEq + 'static> Select<T> {
         }
         match key {
             "down" | "up" => {
-                let opts: Vec<(T, &str)> = self.options.iter().map(|(v, s)| (*v, s.as_ref())).collect();
+                let opts: Vec<(T, &str)> =
+                    self.options.iter().map(|(v, s)| (*v, s.as_ref())).collect();
                 if let Some(v) = step_value(&opts, self.value, if key == "down" { 1 } else { -1 }) {
                     self.choose(v, cx);
                 }
@@ -272,10 +280,9 @@ impl<T: Copy + PartialEq + 'static> Render for Select<T> {
                         .top(px(0.))
                         .bottom(px(0.))
                         .w(px(24.)),
-                    )
-
+                    ),
             )
-.child(
+            .child(
                 canvas(
                     {
                         let view = view.clone();
