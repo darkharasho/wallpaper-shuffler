@@ -20,7 +20,7 @@ jobs:
         run: |
           # grep exits 1 for "no match"; a match (0) or an error such as a missing path (2) fails
           rc=0
-          grep -rnE '\bgpui(_platform)?\b' src/core src/imaging src/plasma.rs src/ipc src/daemon || rc=$?
+          grep -rnE '\bgpui(_platform)?\b' src/core src/imaging src/plasma.rs src/ipc src/daemon src/update || rc=$?
           test "$rc" -eq 1
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings

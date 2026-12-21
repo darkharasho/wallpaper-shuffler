@@ -90,6 +90,10 @@ export WS_OUT="${WS_OUT:-/tmp/ws-headless/$name}"
 mkdir -p "$WS_OUT"
 rm -f "$WS_OUT/fake-plasma.ready"
 export WS_OUT
+# A private runtime dir: instance locks, sockets and kwin's wayland socket stay out of the
+# owner's real $XDG_RUNTIME_DIR. Removed after the session is reaped.
+XDG_RUNTIME_DIR=$(mktemp -d -t ws-rt.XXXXXX)
+export XDG_RUNTIME_DIR
 # The session runs in its own session (setsid) so it can be reaped as a whole: on timeout, on
 # INT/TERM and on normal exit everything still in that session is killed.
 TO="${HEADLESS_TIMEOUT:-600}"
@@ -101,7 +105,7 @@ reap() {
   sleep 2
   pkill -KILL -s "$SID" 2>/dev/null
 }
-trap 'reap; exit 130' INT TERM
+trap 'reap; rm -rf "$XDG_RUNTIME_DIR"; exit 130' INT TERM
 SECONDS=0
 rc=0
 while kill -0 "$SID" 2>/dev/null; do
@@ -114,5 +118,6 @@ while kill -0 "$SID" 2>/dev/null; do
 done
 if [ "$rc" = 0 ]; then wait "$SID"; rc=$?; fi
 reap
+rm -rf "$XDG_RUNTIME_DIR"
 echo "run.sh $name: exit $rc (logs in $WS_OUT)"
 exit $rc

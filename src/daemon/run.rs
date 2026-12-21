@@ -11,7 +11,10 @@ use crate::core::Core;
 use crate::core::paths::Paths;
 use crate::daemon::desktop_entry::{self, reconcile_autostart, stable_icon};
 use crate::daemon::notify;
-use crate::daemon::state::{DaemonEvent, DaemonState, Effect, StartOptions, TrayState};
+use crate::daemon::state::{
+    DaemonEvent, DaemonState, Effect, StartOptions, TrayState, UpdaterEvent,
+};
+use crate::daemon::updater;
 use crate::daemon::tray::{self, Tray};
 use crate::daemon::window_slot::ConnId;
 use crate::daemon::workers::{DesktopJob, Sink, ThumbWorker, now_ms, spawn_desktop_worker};
@@ -52,9 +55,22 @@ fn effect_label(e: &Effect) -> String {
     }
 }
 
-/// Task 17 starts the update check / install here.
-fn start_update_check() {}
-fn install_update(_path: PathBuf) {}
+/// Starts the downloaded AppImage, detached and with the old image's AppImage variables
+/// removed so the new one sets its own.
+fn spawn_installed(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(path)
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("ARGV0")
+        .env_remove("OWD")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map(drop)
+}
 
 /// Writer halves of the live connections. A connection stays in the map until it is closed
 /// (`Close`, a failed write, or `ConnClosed`), so no stream outlives its connection.
@@ -123,6 +139,13 @@ impl Shell {
         }
     }
 
+    fn exit_now(&self) -> ! {
+        if let Some(p) = &self.socket_path {
+            let _ = std::fs::remove_file(p);
+        }
+        std::process::exit(0);
+    }
+
     fn apply(&mut self, effects: Vec<Effect>) {
         for e in effects {
             if self.debug {
@@ -144,8 +167,22 @@ impl Shell {
                 }
                 Effect::QueueThumbs { r#gen, jobs } => self.thumbs.queue(r#gen, jobs),
                 Effect::CancelThumbs => self.thumbs.cancel(),
-                Effect::StartUpdateCheck => start_update_check(),
-                Effect::InstallUpdate(p) => install_update(p),
+                Effect::StartUpdateCheck => {
+                    let tx = std::sync::Mutex::new(self.tx.clone());
+                    updater::start_check(Arc::new(move |e| {
+                        let _ = tx.lock().unwrap().send(Inbox::Event(e));
+                    }));
+                }
+                Effect::InstallUpdate(p) => match spawn_installed(&p) {
+                    // The new daemon takes over; the window sees EOF and exits.
+                    Ok(()) => self.exit_now(),
+                    Err(e) => {
+                        let msg = format!("Unable to start the update: {e}");
+                        let _ = self.tx.send(Inbox::Event(DaemonEvent::Updater(
+                            UpdaterEvent::Error(msg),
+                        )));
+                    }
+                },
                 Effect::RefreshTray(t) => self.refresh_tray(t),
                 Effect::ReconcileAutostart(on) => {
                     if let Err(e) = reconcile_autostart(&self.paths, on) {
@@ -157,12 +194,7 @@ impl Shell {
                     // SAFETY: plain libc call with no pointer arguments.
                     unsafe { libc::malloc_trim(0) };
                 }
-                Effect::Exit => {
-                    if let Some(p) = &self.socket_path {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    std::process::exit(0);
-                }
+                Effect::Exit => self.exit_now(),
             }
         }
     }

@@ -36,13 +36,32 @@ pub struct MainView {
     choosing: bool,
     status: StatusModel,
     epoch: Instant,
+    /// The updater error last seen in a snapshot, so each one is announced once.
+    seen_update_error: Option<String>,
+}
+
+/// The updater error to announce: `Some` when `current` is an error that differs from `seen`.
+fn new_update_error(seen: &mut Option<String>, current: Option<String>) -> Option<String> {
+    if *seen == current {
+        return None;
+    }
+    seen.clone_from(&current);
+    current
 }
 
 const UNEXPECTED: &str = "Unexpected failure";
 
 impl MainView {
     pub fn new(model: Entity<ClientModel>, memory: &WindowMemory, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&model, |this, model, cx| {
+            // renderer `update-status` handler: a new updater error shows as an error status.
+            let err = model.read(cx).snap.updater.error.clone();
+            if let Some(msg) = new_update_error(&mut this.seen_update_error, err) {
+                this.show_status(msg, StatusKind::Error, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         let weak = cx.weak_entity();
         let scroll = ScrollHandle::new();
         let gallery = {
@@ -53,6 +72,7 @@ impl MainView {
             let model = model.clone();
             cx.new(|cx| Sidebar::new(weak, model, window, cx))
         };
+        let seen_update_error = model.read(cx).snap.updater.error.clone();
         let mut view = Self {
             model,
             sidebar,
@@ -66,6 +86,7 @@ impl MainView {
             choosing: false,
             status: StatusModel::default(),
             epoch: Instant::now(),
+            seen_update_error,
         };
         // `DOMContentLoaded` -> `getAppState`: busy until the first reply.
         view.run(Command::Refresh, None, false, cx);
@@ -347,7 +368,17 @@ impl Render for MainView {
 
 #[cfg(test)]
 mod tests {
-    use super::file_uri_path;
+    use super::{file_uri_path, new_update_error};
+
+    #[test]
+    fn update_errors_announce_once() {
+        let mut seen = None;
+        assert_eq!(new_update_error(&mut seen, None), None);
+        assert_eq!(new_update_error(&mut seen, Some("x".into())), Some("x".into()));
+        assert_eq!(new_update_error(&mut seen, Some("x".into())), None);
+        assert_eq!(new_update_error(&mut seen, None), None); // cleared: nothing to show
+        assert_eq!(new_update_error(&mut seen, Some("x".into())), Some("x".into()));
+    }
 
     #[test]
     fn portal_uri_to_path() {
