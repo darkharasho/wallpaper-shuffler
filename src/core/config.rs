@@ -194,7 +194,7 @@ pub fn load(paths: &Paths) -> Config {
     normalize(&raw, &paths.default_wallpaper_dir, &cwd())
 }
 
-pub fn to_json(cfg: &Config) -> String {
+pub fn to_json(cfg: &Config) -> io::Result<String> {
     let mut m = Map::new();
     m.insert(
         "wallpaperDir".into(),
@@ -229,10 +229,8 @@ pub fn to_json(cfg: &Config) -> String {
     for (k, v) in &cfg.extra {
         m.insert(k.clone(), v.clone());
     }
-    format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_else(|_| "{}".into())
-    )
+    let text = serde_json::to_string_pretty(&Value::Object(m)).map_err(io::Error::other)?;
+    Ok(format!("{text}\n"))
 }
 
 /// Writes `text` to a sibling temp file, then renames it over `path`.
@@ -251,7 +249,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 
 pub fn persist(cfg: &Config, paths: &Paths) -> io::Result<()> {
     paths.ensure_dirs()?;
-    write_atomic(&paths.config_path, &to_json(cfg))
+    write_atomic(&paths.config_path, &to_json(cfg)?)
 }
 
 #[cfg(test)]
@@ -341,7 +339,7 @@ mod tests {
     fn persist_matches_electron_layout() {
         let raw: Value = serde_json::from_str(REAL).unwrap();
         let c = norm(raw);
-        assert_eq!(to_json(&c), REAL);
+        assert_eq!(to_json(&c).unwrap(), REAL);
     }
 
     #[test]
@@ -350,17 +348,17 @@ mod tests {
         let raw: Value = serde_json::from_str(&with_extra).unwrap();
         let c = norm(raw);
         assert_eq!(c.extra.len(), 1);
-        assert_eq!(to_json(&c), with_extra);
+        assert_eq!(to_json(&c).unwrap(), with_extra);
         // Known keys given out of order still come first.
         let c = norm(json!({"futureKey": 1, "autoRotate": true}));
-        let text = to_json(&c);
+        let text = to_json(&c).unwrap();
         assert!(text.find("lastAppliedAt").unwrap() < text.find("futureKey").unwrap());
     }
 
     #[test]
     fn fractional_last_applied_at_stays_float() {
         let c = norm(json!({"lastAppliedAt": 1.5}));
-        assert!(to_json(&c).contains("\"lastAppliedAt\": 1.5"));
+        assert!(to_json(&c).unwrap().contains("\"lastAppliedAt\": 1.5"));
     }
 
     #[test]
