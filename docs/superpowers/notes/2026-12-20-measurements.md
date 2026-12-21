@@ -45,3 +45,15 @@ Fixed in this task (each its own commit):
 - The last card column lost its right border and rounded corners (the grid clip was rounded down to a whole pixel).
 - Empty-state dashed box was 1 px inside Electron's on every side, 1 px taller, and its text 1 px low.
 - Sampled colours/sizes of the select popup, the number spinner, the clear button and the pill tooltip against the pairs: all matched, nothing to feed back into Tasks 12-14.
+
+## Electron-to-Rust update bridge test (Task 19)
+
+Throwaway public repo with v3.0.0 and v3.0.1 releases (since deleted); headless session, isolated HOME, v2.2.0 built with `GITHUB_RELEASE_REPO` pointing at the test repo.
+
+| Path | Result |
+|---|---|
+| v2.2.0 "Restart to update" -> 3.0.0 | PASS: file replaced by the 3.0.0 build (sha256 match), Rust daemon + `--window` running with the isolated HOME, config unchanged, autostart `Exec=` kept |
+| v2.2.0 quit from tray (install on quit) -> 3.0.0 | PASS: Electron gone within 1 s, file is the 3.0.0 build, nothing relaunched, starting it opens 3.0.0 |
+| 3.0.0 -> 3.0.1 (`WALLPAPER_SHUFFLER_UPDATE_REPO`) | PASS: pill Check updates / Checking... / Downloading... / 41% / Restart to update; xdotool click: old daemon gone, 3.0.1 daemon + window start, titlebar `v3.0.1` |
+
+Uploaded AppImages built with `--remap-path-prefix`; `strings -a | grep -ci $USER` was 0 for the AppImage and the extracted binary.
